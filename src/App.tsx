@@ -1,8 +1,648 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  DEFAULT_TECTONICS_PARAMS,
+  type TectonicsParams,
+  type WorldTectonicsData,
+} from "./simulation";
+import {
+  bakeEquirectangularGrid,
+  inspectMapPoint,
+  renderMapToCanvas,
+  type BakedMapGrid,
+  type MapLayer,
+  type PointInspection,
+} from "./renderer/mapRenderer";
+import {
+  DEFAULT_GLOBE_VIEW,
+  GlobeRenderer,
+  pickGlobeNormalizedCoord,
+  type GlobeViewState,
+} from "./renderer/globeRenderer";
+import type {
+  WorkerGenerateRequest,
+  WorkerResponseMessage,
+} from "./worker/simulationWorker";
+
+const MAP_WIDTH = 1200;
+const MAP_HEIGHT = 600;
+
+type ViewMode = "2d" | "3d";
+
+const LAYER_OPTIONS: ReadonlyArray<{ id: MapLayer; label: string }> = [
+  { id: "terrain", label: "自然地形" },
+  { id: "elevation", label: "標高分布" },
+  { id: "plates", label: "プレート・運動" },
+  { id: "crust", label: "地殻構造" },
+];
+
+function createRandomSeed(): string {
+  const num = Math.floor(1000 + Math.random() * 9000);
+  const tag = Math.random().toString(36).slice(2, 5);
+  return `earth-${num}-${tag}`;
+}
+
+function wrapAngleRad(rad: number): number {
+  let a = (rad + Math.PI) % (Math.PI * 2);
+  if (a < 0) a += Math.PI * 2;
+  return a - Math.PI;
+}
+
 export function App() {
+  const [params, setParams] = useState<TectonicsParams>(DEFAULT_TECTONICS_PARAMS);
+  const [viewMode, setViewMode] = useState<ViewMode>("2d");
+  const [layer, setLayer] = useState<MapLayer>("terrain");
+  const [showGraticule, setShowGraticule] = useState(true);
+  const [globeView, setGlobeView] = useState<GlobeViewState>(DEFAULT_GLOBE_VIEW);
+  const [isDraggingGlobe, setIsDraggingGlobe] = useState(false);
+
+  const [world, setWorld] = useState<WorldTectonicsData | null>(null);
+  const [grid, setGrid] = useState<BakedMapGrid | null>(null);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [progressStage, setProgressStage] = useState("待機中");
+  const [progressValue, setProgressValue] = useState(0);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [inspection, setInspection] = useState<PointInspection | null>(null);
+
+  const workerRef = useRef<Worker | null>(null);
+  const requestIdRef = useRef(0);
+  const mapCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const globeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const globeRendererRef = useRef<GlobeRenderer | null>(null);
+  const dragStateRef = useRef<{
+    pointerId: number;
+    lastX: number;
+    lastY: number;
+  } | null>(null);
+
+  const runSimulation = useCallback((nextParams: TectonicsParams) => {
+    if (!workerRef.current) return;
+    const requestId = ++requestIdRef.current;
+    setIsGenerating(true);
+    setErrorMessage(null);
+    setProgressStage("シミュレーションを開始中");
+    setProgressValue(0.02);
+
+    const req: WorkerGenerateRequest = {
+      type: "generate",
+      requestId,
+      params: nextParams,
+    };
+    workerRef.current.postMessage(req);
+  }, []);
+
+  useEffect(() => {
+    const worker = new Worker(
+      new URL("./worker/simulationWorker.ts", import.meta.url),
+      { type: "module" }
+    );
+    workerRef.current = worker;
+
+    worker.onmessage = (event: MessageEvent<WorkerResponseMessage>) => {
+      const msg = event.data;
+      if (msg.requestId !== requestIdRef.current) return;
+
+      if (msg.type === "progress") {
+        setProgressStage(msg.stage);
+        setProgressValue(msg.progress);
+      } else if (msg.type === "result") {
+        setProgressStage("地図を投影描画中");
+        setProgressValue(0.98);
+        const baked = bakeEquirectangularGrid(msg.data, MAP_WIDTH, MAP_HEIGHT);
+        setWorld(msg.data);
+        setGrid(baked);
+        setIsGenerating(false);
+        setProgressStage("完了");
+        setProgressValue(1);
+      } else if (msg.type === "error") {
+        setErrorMessage(msg.message);
+        setIsGenerating(false);
+      }
+    };
+
+    worker.onerror = (err) => {
+      setErrorMessage(err.message || "Web Worker 実行中にエラーが発生しました。");
+      setIsGenerating(false);
+    };
+
+    runSimulation(DEFAULT_TECTONICS_PARAMS);
+
+    return () => {
+      worker.terminate();
+      workerRef.current = null;
+    };
+  }, [runSimulation]);
+
+  // WebGL 3D 地球儀レンダラーを初期化
+  useEffect(() => {
+    if (!globeCanvasRef.current) return;
+    try {
+      const renderer = new GlobeRenderer(globeCanvasRef.current);
+      globeRendererRef.current = renderer;
+      return () => {
+        renderer.dispose();
+        globeRendererRef.current = null;
+      };
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "WebGL の初期化に失敗しました。"
+      );
+      return undefined;
+    }
+  }, []);
+
+  // 2D 地図キャンバスを描画し、そのまま 3D 地球儀テクスチャへ同期
+  useEffect(() => {
+    if (!mapCanvasRef.current || !world || !grid) return;
+    renderMapToCanvas(mapCanvasRef.current, world, grid, layer, showGraticule);
+    if (globeRendererRef.current) {
+      globeRendererRef.current.uploadTexture(mapCanvasRef.current);
+      if (viewMode === "3d") {
+        globeRendererRef.current.render(globeView);
+      }
+    }
+  }, [world, grid, layer, showGraticule, viewMode, globeView]);
+
+  // 3D 地球儀の視点変更時に再描画
+  useEffect(() => {
+    if (viewMode !== "3d" || !globeRendererRef.current || !world) return;
+    globeRendererRef.current.render(globeView);
+  }, [viewMode, globeView, world]);
+
+  // 3D 地球儀のホイールズーム（ページスクロールを防止するため non-passive で登録）
+  useEffect(() => {
+    const canvas = globeCanvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      if (viewMode !== "3d") return;
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
+      setGlobeView((prev) => ({
+        ...prev,
+        zoom: Math.max(0.75, Math.min(2.8, prev.zoom * factor)),
+      }));
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+  }, [viewMode]);
+
+  const handleGenerate = () => {
+    runSimulation(params);
+  };
+
+  const handleRandomSeed = () => {
+    const nextParams = { ...params, seed: createRandomSeed() };
+    setParams(nextParams);
+    runSimulation(nextParams);
+  };
+
+  const handleMapMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!world || !grid || !mapCanvasRef.current) return;
+    const rect = mapCanvasRef.current.getBoundingClientRect();
+    const normX = (e.clientX - rect.left) / rect.width;
+    const normY = (e.clientY - rect.top) / rect.height;
+    setInspection(inspectMapPoint(world, grid, normX, normY));
+  };
+
+  const handleGlobePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!globeCanvasRef.current) return;
+    globeCanvasRef.current.setPointerCapture(e.pointerId);
+    dragStateRef.current = {
+      pointerId: e.pointerId,
+      lastX: e.clientX,
+      lastY: e.clientY,
+    };
+    setIsDraggingGlobe(true);
+  };
+
+  const handleGlobePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = globeCanvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+
+    if (dragStateRef.current && dragStateRef.current.pointerId === e.pointerId) {
+      const dx = e.clientX - dragStateRef.current.lastX;
+      const dy = e.clientY - dragStateRef.current.lastY;
+      dragStateRef.current.lastX = e.clientX;
+      dragStateRef.current.lastY = e.clientY;
+
+      setGlobeView((prev) => {
+        const radPerPx = 2.4 / (Math.min(rect.width, rect.height) * prev.zoom);
+        const nextLon = wrapAngleRad(prev.centerLon - dx * radPerPx);
+        const nextLat = Math.max(
+          -Math.PI * 0.495,
+          Math.min(Math.PI * 0.495, prev.centerLat + dy * radPerPx)
+        );
+        return { ...prev, centerLon: nextLon, centerLat: nextLat };
+      });
+      return;
+    }
+
+    if (!world || !grid) return;
+    const normX = (e.clientX - rect.left) / rect.width;
+    const normY = (e.clientY - rect.top) / rect.height;
+    const hit = pickGlobeNormalizedCoord(
+      normX,
+      normY,
+      canvas.width / canvas.height,
+      globeView
+    );
+    if (hit) {
+      setInspection(inspectMapPoint(world, grid, hit.normX, hit.normY));
+    } else {
+      setInspection(null);
+    }
+  };
+
+  const handleGlobePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (dragStateRef.current && dragStateRef.current.pointerId === e.pointerId) {
+      globeCanvasRef.current?.releasePointerCapture(e.pointerId);
+      dragStateRef.current = null;
+      setIsDraggingGlobe(false);
+    }
+  };
+
+  const stats = world?.stats;
+
   return (
-    <main className="app-shell">
-      <h1>Map of Nowhere</h1>
-      <p>自然の形成ロジックから架空の世界地図を生成するアプリ（初期セットアップ完了）</p>
-    </main>
+    <div className="workspace">
+      <aside className="sidebar">
+        <header className="brand">
+          <h1>Map of Nowhere</h1>
+          <p className="subtitle">フェーズ 1: プレートテクトニクス・地殻標高モデル</p>
+        </header>
+
+        <section className="panel">
+          <h2>世界シード</h2>
+          <div className="seed-row">
+            <input
+              type="text"
+              value={params.seed}
+              onChange={(e) => setParams({ ...params, seed: e.target.value })}
+              aria-label="世界シード"
+            />
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={handleRandomSeed}
+              disabled={isGenerating}
+            >
+              ランダム
+            </button>
+          </div>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={handleGenerate}
+            disabled={isGenerating}
+          >
+            {isGenerating ? "生成中..." : "この条件で世界を生成"}
+          </button>
+        </section>
+
+        <section className="panel">
+          <h2>表示形式・レイヤー</h2>
+          <div className="mode-toggle" role="group" aria-label="表示形式切替">
+            <button
+              type="button"
+              className={viewMode === "2d" ? "mode-btn active" : "mode-btn"}
+              onClick={() => {
+                setViewMode("2d");
+                setInspection(null);
+              }}
+            >
+              平面 (2D)
+            </button>
+            <button
+              type="button"
+              className={viewMode === "3d" ? "mode-btn active" : "mode-btn"}
+              onClick={() => {
+                setViewMode("3d");
+                setInspection(null);
+              }}
+            >
+              球体 (3D)
+            </button>
+          </div>
+
+          <div className="layer-grid">
+            {LAYER_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={layer === opt.id ? "layer-btn active" : "layer-btn"}
+                onClick={() => setLayer(opt.id)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={showGraticule}
+              onChange={(e) => setShowGraticule(e.target.checked)}
+            />
+            <span>緯線・経線グリッドを表示（30°刻み）</span>
+          </label>
+        </section>
+
+        <section className="panel">
+          <h2>地殻パラメータ</h2>
+
+          <label className="control">
+            <div className="control-head">
+              <span>プレート数</span>
+              <span>{params.plateCount} 枚</span>
+            </div>
+            <input
+              type="range"
+              min={8}
+              max={20}
+              step={1}
+              value={params.plateCount}
+              onChange={(e) =>
+                setParams({ ...params, plateCount: Number(e.target.value) })
+              }
+            />
+          </label>
+
+          <label className="control">
+            <div className="control-head">
+              <span>目標 陸地比率（地球 約29%）</span>
+              <span>{Math.round(params.targetLandRatio * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              min={15}
+              max={50}
+              step={1}
+              value={Math.round(params.targetLandRatio * 100)}
+              onChange={(e) =>
+                setParams({
+                  ...params,
+                  targetLandRatio: Number(e.target.value) / 100,
+                })
+              }
+            />
+          </label>
+
+          <label className="control">
+            <div className="control-head">
+              <span>造山活動の強さ</span>
+              <span>{params.tectonicIntensity.toFixed(1)}x</span>
+            </div>
+            <input
+              type="range"
+              min={0.6}
+              max={1.5}
+              step={0.1}
+              value={params.tectonicIntensity}
+              onChange={(e) =>
+                setParams({
+                  ...params,
+                  tectonicIntensity: Number(e.target.value),
+                })
+              }
+            />
+          </label>
+
+          <label className="control">
+            <div className="control-head">
+              <span>球面メッシュ解像度</span>
+              <span>{params.subdivision === 6 ? "標準 (40,962点)" : "軽量 (10,242点)"}</span>
+            </div>
+            <select
+              value={params.subdivision}
+              onChange={(e) =>
+                setParams({ ...params, subdivision: Number(e.target.value) })
+              }
+            >
+              <option value={6}>標準 — 細分割 6（約 110 km 間隔）</option>
+              <option value={5}>軽量 — 細分割 5（約 220 km 間隔）</option>
+            </select>
+          </label>
+        </section>
+
+        {stats && (
+          <section className="panel">
+            <h2>惑星統計</h2>
+            <dl className="stats-list">
+              <div>
+                <dt>陸地 / 海洋</dt>
+                <dd>
+                  {(stats.landRatio * 100).toFixed(1)}% /{" "}
+                  {(stats.oceanRatio * 100).toFixed(1)}%
+                </dd>
+              </div>
+              <div>
+                <dt>大陸棚（0〜-250m）</dt>
+                <dd>{(stats.shelfRatio * 100).toFixed(1)}%</dd>
+              </div>
+              <div>
+                <dt>最高標高</dt>
+                <dd>+{stats.maxElevationMeters.toLocaleString()} m</dd>
+              </div>
+              <div>
+                <dt>最深海溝</dt>
+                <dd>{stats.minElevationMeters.toLocaleString()} m</dd>
+              </div>
+              <div>
+                <dt>平均陸高 / 平均水深</dt>
+                <dd>
+                  +{stats.meanLandElevationMeters} m / {stats.meanOceanDepthMeters} m
+                </dd>
+              </div>
+              <div>
+                <dt>プレート内訳</dt>
+                <dd>
+                  大陸性 {stats.continentalPlateCount} / 海洋性 {stats.oceanicPlateCount}
+                </dd>
+              </div>
+              <div>
+                <dt>生成時間</dt>
+                <dd>{stats.generationTimeMs} ms</dd>
+              </div>
+            </dl>
+          </section>
+        )}
+      </aside>
+
+      <main className="stage">
+        <div className="map-frame">
+          <canvas
+            ref={mapCanvasRef}
+            width={MAP_WIDTH}
+            height={MAP_HEIGHT}
+            className={viewMode === "2d" ? "map-canvas" : "map-canvas hidden"}
+            onMouseMove={handleMapMouseMove}
+            onMouseLeave={() => setInspection(null)}
+          />
+          <canvas
+            ref={globeCanvasRef}
+            width={MAP_WIDTH}
+            height={MAP_HEIGHT}
+            className={
+              viewMode === "3d"
+                ? isDraggingGlobe
+                  ? "globe-canvas dragging"
+                  : "globe-canvas"
+                : "globe-canvas hidden"
+            }
+            onPointerDown={handleGlobePointerDown}
+            onPointerMove={handleGlobePointerMove}
+            onPointerUp={handleGlobePointerUp}
+            onPointerCancel={handleGlobePointerUp}
+            onPointerLeave={() => {
+              if (!dragStateRef.current) setInspection(null);
+            }}
+          />
+
+          {viewMode === "3d" && (
+            <div className="globe-hud">
+              <span>ドラッグで回転 / ホイールで拡大縮小</span>
+              <button
+                type="button"
+                className="btn-hud"
+                onClick={() => setGlobeView(DEFAULT_GLOBE_VIEW)}
+              >
+                視点リセット
+              </button>
+            </div>
+          )}
+
+          {isGenerating && (
+            <div className="progress-overlay" role="status">
+              <div className="progress-card">
+                <p>{progressStage}</p>
+                <div className="progress-bar">
+                  <div
+                    className="progress-fill"
+                    style={{ width: `${Math.round(progressValue * 100)}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+          {errorMessage && (
+            <div className="error-banner" role="alert">
+              エラー: {errorMessage}
+            </div>
+          )}
+        </div>
+
+        <footer className="inspector-bar">
+          {inspection ? (
+            <div className="inspector-items">
+              <span>
+                座標:{" "}
+                <strong>
+                  {Math.abs(inspection.latDeg).toFixed(1)}°
+                  {inspection.latDeg >= 0 ? "N" : "S"},{" "}
+                  {Math.abs(inspection.lonDeg).toFixed(1)}°
+                  {inspection.lonDeg >= 0 ? "E" : "W"}
+                </strong>
+              </span>
+              <span>
+                標高:{" "}
+                <strong>
+                  {inspection.elevationMeters >= 0 ? "+" : ""}
+                  {inspection.elevationMeters.toLocaleString()} m
+                </strong>
+              </span>
+              <span>
+                地形: <strong>{inspection.landformLabel}</strong>
+              </span>
+              <span>
+                地殻: <strong>{inspection.localCrustLabel}</strong>
+              </span>
+              <span>
+                プレート:{" "}
+                <strong>
+                  P{inspection.plateId + 1}（{inspection.plateCrustLabel}）
+                </strong>
+              </span>
+              <span>
+                境界: <strong>{inspection.boundaryLabel}</strong>
+              </span>
+            </div>
+          ) : (
+            <span className="inspector-hint">
+              {viewMode === "3d"
+                ? "球体上にカーソルを合わせると地点情報を表示します。ドラッグで極や裏側まで自在に回転できます。"
+                : "地図上にカーソルを合わせると、その地点の緯度・経度・標高・地殻・プレート境界情報を確認できます。"}
+            </span>
+          )}
+        </footer>
+
+        <div className="legend-bar">
+          {layer === "plates" ? (
+            <>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#ff388a" }} />
+                衝突造山帯（大陸×大陸）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#ff8a2a" }} />
+                沈み込み上盤（弧状山脈・島弧）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#3e5eff" }} />
+                海溝（沈み込み下盤）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#38e8e8" }} />
+                中央海嶺（海洋発散）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#ffe044" }} />
+                大陸リフト帯
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#e2e8f2" }} />
+                トランスフォーム断層
+              </span>
+            </>
+          ) : layer === "crust" ? (
+            <>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#d8b072" }} />
+                大陸地殻（陸地）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#5ca6ba" }} />
+                大陸地殻（沈水した大陸棚）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#203c68" }} />
+                海洋地殻（深海・海嶺・海溝）
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#0e224e" }} />
+                海溝・深海
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#7ac0d6" }} />
+                大陸棚
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#5b9158" }} />
+                平野・低地
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#b6925e" }} />
+                山地・高原
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#f4f6fa" }} />
+                高山帯
+              </span>
+            </>
+          )}
+        </div>
+      </main>
+    </div>
   );
 }

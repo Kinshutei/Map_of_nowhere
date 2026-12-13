@@ -1,0 +1,1003 @@
+import { SimplexNoise3D } from "./noise";
+import { SeededRng } from "./rng";
+import {
+  BOUNDARY_CONVERGENT_COLLISION,
+  BOUNDARY_CONVERGENT_SUBDUCTION_UPPER,
+  BOUNDARY_CONVERGENT_TRENCH,
+  BOUNDARY_DIVERGENT_RIDGE,
+  BOUNDARY_DIVERGENT_RIFT,
+  BOUNDARY_NONE,
+  BOUNDARY_TRANSFORM,
+  type PlateInfo,
+  type SphericalMesh,
+  type TectonicsParams,
+  type WorldStats,
+  type WorldTectonicsData,
+} from "./types";
+
+const EARTH_RADIUS_KM = 6371;
+
+/** プレート可視化用の見分けやすいカラーパレット */
+const PLATE_PALETTE: ReadonlyArray<[number, number, number]> = [
+  [214, 98, 88],
+  [78, 152, 211],
+  [97, 178, 114],
+  [222, 165, 72],
+  [158, 114, 198],
+  [68, 178, 178],
+  [217, 118, 163],
+  [148, 174, 78],
+  [229, 134, 75],
+  [96, 126, 204],
+  [184, 108, 92],
+  [84, 164, 142],
+  [198, 146, 186],
+  [172, 154, 92],
+  [112, 164, 212],
+  [208, 124, 114],
+  [124, 178, 134],
+  [192, 132, 86],
+  [132, 122, 196],
+  [92, 158, 168],
+];
+
+/** 軽量な優先度付きキュー (Min-Heap) */
+class MinHeap {
+  private keys: Float32Array;
+  private values: Int32Array;
+  public size = 0;
+
+  constructor(initialCapacity = 4096) {
+    this.keys = new Float32Array(initialCapacity);
+    this.values = new Int32Array(initialCapacity);
+  }
+
+  push(key: number, value: number): void {
+    if (this.size >= this.keys.length) {
+      const nextCap = this.keys.length * 2;
+      const nextKeys = new Float32Array(nextCap);
+      const nextValues = new Int32Array(nextCap);
+      nextKeys.set(this.keys);
+      nextValues.set(this.values);
+      this.keys = nextKeys;
+      this.values = nextValues;
+    }
+    let i = this.size++;
+    this.keys[i] = key;
+    this.values[i] = value;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (this.keys[p] <= this.keys[i]) break;
+      const tk = this.keys[p];
+      const tv = this.values[p];
+      this.keys[p] = this.keys[i];
+      this.values[p] = this.values[i];
+      this.keys[i] = tk;
+      this.values[i] = tv;
+      i = p;
+    }
+  }
+
+  pop(): number {
+    const top = this.values[0];
+    const last = --this.size;
+    if (last > 0) {
+      this.keys[0] = this.keys[last];
+      this.values[0] = this.values[last];
+      let i = 0;
+      while (true) {
+        const l = i * 2 + 1;
+        const r = l + 1;
+        let smallest = i;
+        if (l < last && this.keys[l] < this.keys[smallest]) smallest = l;
+        if (r < last && this.keys[r] < this.keys[smallest]) smallest = r;
+        if (smallest === i) break;
+        const tk = this.keys[i];
+        const tv = this.values[i];
+        this.keys[i] = this.keys[smallest];
+        this.values[i] = this.values[smallest];
+        this.keys[smallest] = tk;
+        this.values[smallest] = tv;
+        i = smallest;
+      }
+    }
+    return top;
+  }
+}
+
+export type ProgressCallback = (stage: string, progress: number) => void;
+
+export function generateTectonics(
+  mesh: SphericalMesh,
+  params: TectonicsParams,
+  onProgress?: ProgressCallback
+): WorldTectonicsData {
+  const startTime = performance.now();
+  const rng = new SeededRng(params.seed);
+  const plateNoise = new SimplexNoise3D(`${params.seed}:plate`);
+  const crustNoise = new SimplexNoise3D(`${params.seed}:crust`);
+  const mountainNoise = new SimplexNoise3D(`${params.seed}:mountain`);
+  const detailNoise = new SimplexNoise3D(`${params.seed}:detail`);
+
+  const n = mesh.vertexCount;
+  const { positions, neighborOffsets, neighbors } = mesh;
+  const edgeKm = mesh.meanEdgeLengthRad * EARTH_RADIUS_KM;
+
+  // 1. プレートシード選定とノイズ重み付き成長
+  onProgress?.("プレート分割を計算中", 0.15);
+  const plateCount = Math.max(6, Math.min(24, Math.round(params.plateCount)));
+  const plateSeeds = pickPlateSeeds(mesh, plateCount, rng);
+  const plateGrowthSpeed = new Float32Array(plateCount);
+  for (let p = 0; p < plateCount; p++) {
+    // 地球のように大プレート(太平洋・ユーラシア)と中・小プレート(ナスカ・フィリピン海等)が混在する速度比
+    plateGrowthSpeed[p] = p < Math.ceil(plateCount * 0.45)
+      ? rng.range(0.68, 0.92)
+      : rng.range(1.05, 1.48);
+  }
+
+  const plateIds = growPlates(mesh, plateSeeds, plateGrowthSpeed, plateNoise);
+  smoothPlateIslands(mesh, plateIds);
+
+  // プレート面積（頂点数）と重心を算出
+  const plateCounts = new Uint32Array(plateCount);
+  const plateCenterSum = new Float64Array(plateCount * 3);
+  for (let i = 0; i < n; i++) {
+    const p = plateIds[i];
+    plateCounts[p]++;
+    plateCenterSum[p * 3] += positions[i * 3];
+    plateCenterSum[p * 3 + 1] += positions[i * 3 + 1];
+    plateCenterSum[p * 3 + 2] += positions[i * 3 + 2];
+  }
+
+  // 2. 各プレートの地殻属性・オイラー回転軸・角速度を設定
+  onProgress?.("大陸地殻と海洋地殻を形成中", 0.3);
+  const sortedPlateOrder = Array.from({ length: plateCount }, (_, i) => i).sort(
+    (a, b) => plateCounts[b] - plateCounts[a]
+  );
+
+  // 最大プレートの1つは太平洋的な巨大海洋プレートにしやすい確率を上げつつ、
+  // 全体の約半分が大陸塊を持つプレートになるように配分
+  const plateIsContinental = new Uint8Array(plateCount);
+  const targetContPlates = Math.max(3, Math.round(plateCount * 0.52));
+  let assignedCont = 0;
+  for (let rank = 0; rank < plateCount; rank++) {
+    const pid = sortedPlateOrder[rank];
+    if (rank === 0 && rng.next() < 0.65) {
+      // 最大プレートを巨大海洋プレート（太平洋型）にする
+      plateIsContinental[pid] = 0;
+      continue;
+    }
+    const remaining = plateCount - rank;
+    const needed = targetContPlates - assignedCont;
+    if (needed > 0 && (needed >= remaining || rng.next() < needed / remaining + 0.12)) {
+      plateIsContinental[pid] = 1;
+      assignedCont++;
+    }
+  }
+
+  const plates: PlateInfo[] = [];
+  for (let p = 0; p < plateCount; p++) {
+    const cx = plateCenterSum[p * 3];
+    const cy = plateCenterSum[p * 3 + 1];
+    const cz = plateCenterSum[p * 3 + 2];
+    const cLen = Math.hypot(cx, cy, cz) || 1;
+    const axis = rng.unitVector3();
+    // 海洋プレートは沈み込みスラブの引っ張りによりやや速く動きやすい傾向を反映
+    const speed = plateIsContinental[p]
+      ? rng.range(0.32, 0.78)
+      : rng.range(0.55, 1.05);
+    plates.push({
+      id: p,
+      crustType: plateIsContinental[p] ? "continental" : "oceanic",
+      eulerAxis: axis,
+      angularSpeed: speed,
+      center: [cx / cLen, cy / cLen, cz / cLen],
+      vertexCount: plateCounts[p],
+      color: PLATE_PALETTE[p % PLATE_PALETTE.length],
+    });
+  }
+
+  // 3. 大陸地殻（クラトン＋縁海・受動的縁辺の自然分布）を生成
+  // 大陸プレートであっても全面が陸地ではなく、一部に大西洋型の海洋縁辺を持つ
+  const crustType = generateCrustDistribution(
+    mesh,
+    plateIds,
+    plates,
+    params.targetLandRatio,
+    crustNoise,
+    rng
+  );
+
+  // 4. 各頂点のプレート移動速度ベクトル v = ω × r を計算
+  onProgress?.("プレート運動と境界応力を解析中", 0.45);
+  const plateVelocity = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const plate = plates[plateIds[i]];
+    const wx = plate.eulerAxis[0] * plate.angularSpeed;
+    const wy = plate.eulerAxis[1] * plate.angularSpeed;
+    const wz = plate.eulerAxis[2] * plate.angularSpeed;
+    const rx = positions[i * 3];
+    const ry = positions[i * 3 + 1];
+    const rz = positions[i * 3 + 2];
+    plateVelocity[i * 3] = wy * rz - wz * ry;
+    plateVelocity[i * 3 + 1] = wz * rx - wx * rz;
+    plateVelocity[i * 3 + 2] = wx * ry - wy * rx;
+  }
+
+  // 5. プレート境界の物理分類（収束・沈み込み・海溝・海嶺・リフト・トランスフォーム）
+  const boundaryType = new Uint8Array(n);
+  const boundaryStress = new Float32Array(n);
+
+  const collisionSeeds: number[] = [];
+  const collisionSeedStrength: number[] = [];
+  const subductionUpperSeeds: number[] = [];
+  const subductionUpperStrength: number[] = [];
+  const trenchSeeds: number[] = [];
+  const trenchStrength: number[] = [];
+  const ridgeSeeds: number[] = [];
+  const ridgeStrength: number[] = [];
+  const riftSeeds: number[] = [];
+  const riftStrength: number[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const pi = plateIds[i];
+    const start = neighborOffsets[i];
+    const end = neighborOffsets[i + 1];
+
+    let maxAbsNormal = 0;
+    let bestType = BOUNDARY_NONE;
+    let bestStress = 0;
+
+    const ix = positions[i * 3];
+    const iy = positions[i * 3 + 1];
+    const iz = positions[i * 3 + 2];
+    const vix = plateVelocity[i * 3];
+    const viy = plateVelocity[i * 3 + 1];
+    const viz = plateVelocity[i * 3 + 2];
+
+    for (let e = start; e < end; e++) {
+      const j = neighbors[e];
+      const pj = plateIds[j];
+      if (pi === pj) continue;
+
+      // i -> j の接線単位ベクトル n_ij
+      let dx = positions[j * 3] - ix;
+      let dy = positions[j * 3 + 1] - iy;
+      let dz = positions[j * 3 + 2] - iz;
+      const radial = dx * ix + dy * iy + dz * iz;
+      dx -= radial * ix;
+      dy -= radial * iy;
+      dz -= radial * iz;
+      const dLen = Math.hypot(dx, dy, dz) || 1;
+      dx /= dLen;
+      dy /= dLen;
+      dz /= dLen;
+
+      // 相対速度 dv = v_i - v_j の法線成分 (正=収束, 負=発散)
+      const dvx = vix - plateVelocity[j * 3];
+      const dvy = viy - plateVelocity[j * 3 + 1];
+      const dvz = viz - plateVelocity[j * 3 + 2];
+      const conv = dvx * dx + dvy * dy + dvz * dz;
+      const dvSq = dvx * dvx + dvy * dvy + dvz * dvz;
+      const shear = Math.sqrt(Math.max(0, dvSq - conv * conv));
+
+      const ci = crustType[i];
+      const cj = crustType[j];
+      let bType = BOUNDARY_TRANSFORM;
+      let strength = Math.abs(conv);
+
+      if (conv > 0.12) {
+        if (ci === 1 && cj === 1) {
+          bType = BOUNDARY_CONVERGENT_COLLISION;
+        } else if (ci === 1 && cj === 0) {
+          bType = BOUNDARY_CONVERGENT_SUBDUCTION_UPPER;
+        } else if (ci === 0 && cj === 1) {
+          bType = BOUNDARY_CONVERGENT_TRENCH;
+        } else {
+          // 海洋×海洋: 角速度が遅い/古い側（決定論的にプレートIDと速度差で判定）が沈み込む
+          const iSubducts = plates[pi].angularSpeed < plates[pj].angularSpeed
+            || (plates[pi].angularSpeed === plates[pj].angularSpeed && pi > pj);
+          bType = iSubducts
+            ? BOUNDARY_CONVERGENT_TRENCH
+            : BOUNDARY_CONVERGENT_SUBDUCTION_UPPER;
+        }
+      } else if (conv < -0.12) {
+        if (ci === 1 && cj === 1) {
+          bType = BOUNDARY_DIVERGENT_RIFT;
+        } else {
+          bType = BOUNDARY_DIVERGENT_RIDGE;
+        }
+      } else if (shear > 0.1) {
+        bType = BOUNDARY_TRANSFORM;
+        strength = shear * 0.4;
+      } else {
+        bType = BOUNDARY_TRANSFORM;
+        strength = 0.05;
+      }
+
+      if (strength > maxAbsNormal) {
+        maxAbsNormal = strength;
+        bestType = bType;
+        bestStress = conv;
+      }
+    }
+
+    if (bestType !== BOUNDARY_NONE) {
+      boundaryType[i] = bestType;
+      boundaryStress[i] = bestStress;
+      const mag = Math.min(1.8, Math.abs(bestStress));
+      switch (bestType) {
+        case BOUNDARY_CONVERGENT_COLLISION:
+          collisionSeeds.push(i);
+          collisionSeedStrength.push(mag);
+          break;
+        case BOUNDARY_CONVERGENT_SUBDUCTION_UPPER:
+          subductionUpperSeeds.push(i);
+          subductionUpperStrength.push(mag);
+          break;
+        case BOUNDARY_CONVERGENT_TRENCH:
+          trenchSeeds.push(i);
+          trenchStrength.push(mag);
+          break;
+        case BOUNDARY_DIVERGENT_RIDGE:
+          ridgeSeeds.push(i);
+          ridgeStrength.push(mag);
+          break;
+        case BOUNDARY_DIVERGENT_RIFT:
+          riftSeeds.push(i);
+          riftStrength.push(mag);
+          break;
+      }
+    }
+  }
+
+  // 6. 物理距離場（海岸・衝突帯・沈み込み帯・海溝・中央海嶺・リフト）を計算
+  onProgress?.("造山帯・海溝・中央海嶺の距離場を構築中", 0.65);
+  const coastSignedKm = computeSignedCrustDistanceKm(mesh, crustType, edgeKm);
+  const collisionField = computeFeatureDistanceField(
+    mesh,
+    collisionSeeds,
+    collisionSeedStrength,
+    edgeKm,
+    1300
+  );
+  const subductionField = computeFeatureDistanceField(
+    mesh,
+    subductionUpperSeeds,
+    subductionUpperStrength,
+    edgeKm,
+    950
+  );
+  const trenchField = computeFeatureDistanceField(
+    mesh,
+    trenchSeeds,
+    trenchStrength,
+    edgeKm,
+    420
+  );
+  const ridgeField = computeFeatureDistanceField(
+    mesh,
+    ridgeSeeds,
+    ridgeStrength,
+    edgeKm,
+    2400
+  );
+  const riftField = computeFeatureDistanceField(
+    mesh,
+    riftSeeds,
+    riftStrength,
+    edgeKm,
+    650
+  );
+
+  // 7. ホットスポット火山列（ハワイ型）を海洋地殻上に生成
+  const hotspotBoost = computeHotspots(mesh, crustType, plateVelocity, rng);
+
+  // 8. 標高を物理モデルの重ね合わせで合成
+  onProgress?.("標高と海陸プロファイルを合成中", 0.85);
+  const elevation = new Float32Array(n);
+  const intensity = params.tectonicIntensity;
+
+  for (let i = 0; i < n; i++) {
+    const x = positions[i * 3];
+    const y = positions[i * 3 + 1];
+    const z = positions[i * 3 + 2];
+
+    // ドメインワーピングで地形の等方性を崩し自然な弧・湾曲を作る
+    const wx = x + 0.14 * detailNoise.fbm(x * 2.4 + 3.1, y * 2.4, z * 2.4, 2);
+    const wy = y + 0.14 * detailNoise.fbm(x * 2.4, y * 2.4 + 5.7, z * 2.4, 2);
+    const wz = z + 0.14 * detailNoise.fbm(x * 2.4, y * 2.4, z * 2.4 + 9.2, 2);
+
+    const broadFbm = detailNoise.fbm(wx * 2.2, wy * 2.2, wz * 2.2, 4);
+    const fineFbm = detailNoise.fbm(x * 7.5, y * 7.5, z * 7.5, 4);
+    const ridgedMajor = mountainNoise.ridged(wx * 4.5, wy * 4.5, wz * 4.5, 5);
+    const ridgedAncient = mountainNoise.ridged(wx * 2.8 + 11.4, wy * 2.8, wz * 2.8, 4);
+
+    // 8-1. アイソスタシー基準高度（地球の二峰性高度分布：大陸棚→大陸斜面→深海平原）
+    const dCoast = coastSignedKm[i];
+    let h: number;
+    if (dCoast >= 0) {
+      // 大陸地殻内: 海岸付近は低平な沿岸平野〜大陸棚、内陸で +250〜+650m の安定クラトン台地
+      const inlandFactor = 1 - Math.exp(-dCoast / 320);
+      h = -110 + 520 * inlandFactor + broadFbm * 260 + fineFbm * 110;
+      // 古期造山帯（ウラル・アパラチア型：大陸内陸の穏やかな山並み）
+      const ancientMask = Math.max(0, ridgedAncient - 0.52) / 0.48;
+      h += ancientMask * ancientMask * 1450 * inlandFactor;
+    } else {
+      // 海洋地殻: 大陸棚 (-110m -> -220m) から急峻な大陸斜面を経て深海平原 (-4400m) へ
+      const distOut = -dCoast;
+      const slopeT = 1 / (1 + Math.exp(-(distOut - 190) / 55));
+      h = -110 - 4250 * slopeT + broadFbm * 340 + fineFbm * 140;
+    }
+
+    // 8-2. 大陸×大陸 衝突造山帯（ヒマラヤ・チベット高原型）
+    const dColl = collisionField.distKm[i];
+    if (dColl < 1250 && crustType[i] === 1) {
+      const s = collisionField.stress[i];
+      const plateau = Math.exp(-Math.pow(dColl / 560, 1.7));
+      const peakBand = Math.exp(-Math.pow((dColl - 120) / 260, 2));
+      h += intensity * s * (2300 * plateau + (2400 + 3400 * ridgedMajor) * peakBand);
+    }
+
+    // 8-3. 沈み込み上盤（アンデス型弧状山脈 / マリアナ・日本型島弧）
+    const dSub = subductionField.distKm[i];
+    if (dSub < 900) {
+      const s = subductionField.stress[i];
+      if (crustType[i] === 1) {
+        // 大陸縁辺のアンデス型山脈（海溝からやや内陸にピーク）
+        const cordillera = Math.exp(-Math.pow((dSub - 180) / 220, 2));
+        const backArc = Math.exp(-Math.pow(dSub / 540, 2));
+        h += intensity * s * ((1800 + 3200 * ridgedMajor) * cordillera + 750 * backArc);
+      } else {
+        // 海洋×海洋の火山島弧（弧状に連なる海山・火山島）
+        const arcBand = Math.exp(-Math.pow((dSub - 150) / 130, 2));
+        const islandNoise = Math.max(0, ridgedMajor * 0.75 + fineFbm * 0.35);
+        h += intensity * s * (2600 + 3800 * islandNoise) * arcBand;
+      }
+    }
+
+    // 8-4. 沈み込み海溝（深く狭い海溝）
+    const dTrench = trenchField.distKm[i];
+    if (dTrench < 380 && crustType[i] === 0) {
+      const s = trenchField.stress[i];
+      const trenchProfile = Math.exp(-Math.pow(dTrench / 115, 1.6));
+      h -= intensity * Math.min(1.5, s) * 4100 * trenchProfile;
+    }
+
+    // 8-5. 中央海嶺（プレート冷却則に従う海底山脈）
+    const dRidge = ridgeField.distKm[i];
+    if (dRidge < 2300 && crustType[i] === 0) {
+      const coolingCurve = 1 / (1 + Math.sqrt(dRidge / 260));
+      const ridgeCrest = Math.exp(-Math.pow(dRidge / 150, 2)) * (0.45 + 0.55 * ridgedMajor);
+      // 中央リフト谷をわずかに刻む
+      const axialValley = Math.exp(-Math.pow(dRidge / 45, 2)) * 380;
+      h += 1750 * coolingCurve + 680 * ridgeCrest - axialValley;
+    }
+
+    // 8-6. 大陸リフト帯（東アフリカ大地溝帯・紅海型）
+    const dRift = riftField.distKm[i];
+    if (dRift < 600 && crustType[i] === 1) {
+      const s = riftField.stress[i];
+      const trough = Math.exp(-Math.pow(dRift / 110, 2));
+      const shoulder = Math.exp(-Math.pow((dRift - 230) / 110, 2));
+      h += intensity * s * (-1650 * trough + (650 + 450 * ridgedMajor) * shoulder);
+    }
+
+    // 8-7. ホットスポット火山列
+    if (hotspotBoost[i] > 0) {
+      h += hotspotBoost[i] * (0.75 + 0.35 * ridgedMajor);
+    }
+
+    elevation[i] = h;
+  }
+
+  // 9. 海面基準を目標陸地比に自然収束させる（二峰性分布を壊さない緩やかなキャリブレーション）
+  calibrateSeaLevel(elevation, params.targetLandRatio);
+
+  // 10. 最終クランプと統計集計
+  const stats = finalizeAndComputeStats(
+    elevation,
+    crustType,
+    plates,
+    mesh.vertexCount,
+    mesh.triangleCount,
+    performance.now() - startTime
+  );
+
+  onProgress?.("地殻シミュレーション完了", 1.0);
+
+  return {
+    params,
+    vertexCount: mesh.vertexCount,
+    triangleCount: mesh.triangleCount,
+    positions: mesh.positions,
+    latitudes: mesh.latitudes,
+    longitudes: mesh.longitudes,
+    triangles: mesh.triangles,
+    elevation,
+    plateIds,
+    crustType,
+    boundaryType,
+    boundaryStress,
+    plateVelocity,
+    plates,
+    stats,
+  };
+}
+
+function pickPlateSeeds(
+  mesh: SphericalMesh,
+  plateCount: number,
+  rng: SeededRng
+): number[] {
+  const n = mesh.vertexCount;
+  const { positions } = mesh;
+  const seeds: number[] = [];
+  seeds.push(rng.int(0, n - 1));
+
+  // Mitchell's best-candidate に近い球面散布（均等すぎず偏りすぎない自然なプレート間隔）
+  const candidatesPerSeed = 28;
+  while (seeds.length < plateCount) {
+    let bestCandidate = 0;
+    let bestScore = -1;
+    for (let c = 0; c < candidatesPerSeed; c++) {
+      const idx = rng.int(0, n - 1);
+      const x = positions[idx * 3];
+      const y = positions[idx * 3 + 1];
+      const z = positions[idx * 3 + 2];
+      let minDist = Infinity;
+      for (let s = 0; s < seeds.length; s++) {
+        const si = seeds[s];
+        const dot =
+          x * positions[si * 3] +
+          y * positions[si * 3 + 1] +
+          z * positions[si * 3 + 2];
+        const dist = Math.acos(Math.max(-1, Math.min(1, dot)));
+        if (dist < minDist) minDist = dist;
+      }
+      // 少しの揺らぎを入れて地球の大小プレート混在を許す
+      const score = minDist * rng.range(0.82, 1.18);
+      if (score > bestScore) {
+        bestScore = score;
+        bestCandidate = idx;
+      }
+    }
+    seeds.push(bestCandidate);
+  }
+  return seeds;
+}
+
+function growPlates(
+  mesh: SphericalMesh,
+  seeds: number[],
+  growthSpeed: Float32Array,
+  noise: SimplexNoise3D
+): Uint8Array {
+  const n = mesh.vertexCount;
+  const { positions, neighborOffsets, neighbors } = mesh;
+  const plateIds = new Uint8Array(n);
+  plateIds.fill(255);
+  const bestCost = new Float32Array(n);
+  bestCost.fill(Infinity);
+  const heap = new MinHeap(n);
+
+  for (let p = 0; p < seeds.length; p++) {
+    const v = seeds[p];
+    plateIds[v] = p;
+    bestCost[v] = 0;
+    heap.push(0, v);
+  }
+
+  while (heap.size > 0) {
+    const u = heap.pop();
+    const p = plateIds[u];
+    const baseCost = bestCost[u];
+    const speed = growthSpeed[p];
+
+    const start = neighborOffsets[u];
+    const end = neighborOffsets[u + 1];
+    for (let e = start; e < end; e++) {
+      const v = neighbors[e];
+      // ノイズで辺コストを歪ませ、プレート境界に自然な弧・うねりを与える
+      const vx = positions[v * 3];
+      const vy = positions[v * 3 + 1];
+      const vz = positions[v * 3 + 2];
+      const warp = 1 + 0.55 * noise.fbm(vx * 3.2, vy * 3.2, vz * 3.2, 3);
+      const nextCost = baseCost + speed * Math.max(0.25, warp);
+      if (nextCost < bestCost[v]) {
+        bestCost[v] = nextCost;
+        plateIds[v] = p;
+        heap.push(nextCost, v);
+      }
+    }
+  }
+
+  return plateIds;
+}
+
+function smoothPlateIslands(mesh: SphericalMesh, plateIds: Uint8Array): void {
+  const n = mesh.vertexCount;
+  const { neighborOffsets, neighbors } = mesh;
+  const next = new Uint8Array(plateIds);
+  for (let i = 0; i < n; i++) {
+    const self = plateIds[i];
+    const start = neighborOffsets[i];
+    const end = neighborOffsets[i + 1];
+    let sameCount = 0;
+    let majorPlate = self;
+    let majorCount = 0;
+    for (let e = start; e < end; e++) {
+      const nb = plateIds[neighbors[e]];
+      if (nb === self) {
+        sameCount++;
+      } else {
+        let c = 0;
+        for (let k = start; k < end; k++) {
+          if (plateIds[neighbors[k]] === nb) c++;
+        }
+        if (c > majorCount) {
+          majorCount = c;
+          majorPlate = nb;
+        }
+      }
+    }
+    if (sameCount <= 1 && majorCount >= 4) {
+      next[i] = majorPlate;
+    }
+  }
+  plateIds.set(next);
+}
+
+/**
+ * 大陸プレート内にクラトン（大陸塊）＋受動的縁辺（縁海・海洋部）を形成する
+ */
+function generateCrustDistribution(
+  mesh: SphericalMesh,
+  plateIds: Uint8Array,
+  plates: PlateInfo[],
+  targetLandRatio: number,
+  noise: SimplexNoise3D,
+  rng: SeededRng
+): Uint8Array {
+  const n = mesh.vertexCount;
+  const { positions } = mesh;
+  const score = new Float32Array(n);
+
+  // 各大陸プレートに 1〜2 個のクラトン核を配置
+  const cratonOffsets: Array<[number, number, number]> = plates.map((p) => {
+    const jitter = rng.unitVector3();
+    const ox = p.center[0] + jitter[0] * 0.25;
+    const oy = p.center[1] + jitter[1] * 0.25;
+    const oz = p.center[2] + jitter[2] * 0.25;
+    const len = Math.hypot(ox, oy, oz) || 1;
+    return [ox / len, oy / len, oz / len];
+  });
+
+  // 大陸プレートごとの陸塊サイズ多様性
+  const plateBias = plates.map((p) =>
+    p.crustType === "continental" ? rng.range(0.18, 0.52) : rng.range(-0.95, -0.62)
+  );
+
+  for (let i = 0; i < n; i++) {
+    const p = plateIds[i];
+    const x = positions[i * 3];
+    const y = positions[i * 3 + 1];
+    const z = positions[i * 3 + 2];
+
+    const c = cratonOffsets[p];
+    const dot = x * c[0] + y * c[1] + z * c[2];
+    const angDist = Math.acos(Math.max(-1, Math.min(1, dot)));
+
+    // ドメインワーピング付きノイズで自然な海岸線の入り組みを作る
+    const wx = x + 0.22 * noise.fbm(x * 1.9 + 4.2, y * 1.9, z * 1.9, 3);
+    const wy = y + 0.22 * noise.fbm(x * 1.9, y * 1.9 + 7.1, z * 1.9, 3);
+    const wz = z + 0.22 * noise.fbm(x * 1.9, y * 1.9, z * 1.9 + 2.8, 3);
+    const shape = noise.fbm(wx * 2.1, wy * 2.1, wz * 2.1, 4);
+
+    if (plates[p].crustType === "continental") {
+      // クラトン中心に近いほど大陸地殻になりやすいが、離れると受動的縁辺（海洋部）が現れる
+      const radialFalloff = Math.exp(-Math.pow(angDist / 0.85, 2));
+      score[i] = plateBias[p] + 0.58 * radialFalloff + 0.52 * shape;
+    } else {
+      // 海洋プレートは基本海洋地殻だが、稀に微小大陸（マダガスカル・ニュージーランド型）が生じる余地を残す
+      score[i] = plateBias[p] + 0.42 * shape;
+    }
+  }
+
+  // 大陸地殻（陸地 + 大陸棚）の目標比率に合わせてしきい値を決定
+  const targetCrustRatio = Math.min(0.68, Math.max(0.22, targetLandRatio + 0.08));
+  const sorted = Float32Array.from(score).sort();
+  const thresholdIndex = Math.min(
+    n - 1,
+    Math.max(0, Math.floor(n * (1 - targetCrustRatio)))
+  );
+  const threshold = sorted[thresholdIndex];
+
+  const crustType = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    crustType[i] = score[i] >= threshold ? 1 : 0;
+  }
+
+  // 1頂点だけのノイズ孤立点を軽く除去して自然な地殻境界にする
+  const { neighborOffsets, neighbors } = mesh;
+  const cleaned = new Uint8Array(crustType);
+  for (let i = 0; i < n; i++) {
+    const start = neighborOffsets[i];
+    const end = neighborOffsets[i + 1];
+    let contNb = 0;
+    const deg = end - start;
+    for (let e = start; e < end; e++) {
+      contNb += crustType[neighbors[e]];
+    }
+    if (crustType[i] === 1 && contNb <= 1) cleaned[i] = 0;
+    if (crustType[i] === 0 && contNb >= deg - 1) cleaned[i] = 1;
+  }
+
+  return cleaned;
+}
+
+/** 大陸地殻と海洋地殻の境界からの符号付き距離 (km) を Multi-source BFS で計算 */
+function computeSignedCrustDistanceKm(
+  mesh: SphericalMesh,
+  crustType: Uint8Array,
+  edgeKm: number
+): Float32Array {
+  const n = mesh.vertexCount;
+  const { neighborOffsets, neighbors } = mesh;
+  const distSteps = new Int32Array(n);
+  distSteps.fill(-1);
+  const queue = new Int32Array(n);
+  let head = 0;
+  let tail = 0;
+
+  for (let i = 0; i < n; i++) {
+    const self = crustType[i];
+    const start = neighborOffsets[i];
+    const end = neighborOffsets[i + 1];
+    for (let e = start; e < end; e++) {
+      if (crustType[neighbors[e]] !== self) {
+        distSteps[i] = 0;
+        queue[tail++] = i;
+        break;
+      }
+    }
+  }
+
+  while (head < tail) {
+    const u = queue[head++];
+    const nextStep = distSteps[u] + 1;
+    const start = neighborOffsets[u];
+    const end = neighborOffsets[u + 1];
+    for (let e = start; e < end; e++) {
+      const v = neighbors[e];
+      if (distSteps[v] === -1) {
+        distSteps[v] = nextStep;
+        queue[tail++] = v;
+      }
+    }
+  }
+
+  const signedKm = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const km = (distSteps[i] < 0 ? 50 : distSteps[i] + 0.5) * edgeKm;
+    signedKm[i] = crustType[i] === 1 ? km : -km;
+  }
+  return signedKm;
+}
+
+/** 特定の境界シード群からの球面距離 (km) と伝播応力を計算 */
+function computeFeatureDistanceField(
+  mesh: SphericalMesh,
+  seeds: number[],
+  seedStrength: number[],
+  edgeKm: number,
+  maxDistanceKm: number
+): { distKm: Float32Array; stress: Float32Array } {
+  const n = mesh.vertexCount;
+  const distKm = new Float32Array(n);
+  distKm.fill(maxDistanceKm + 1000);
+  const stress = new Float32Array(n);
+
+  if (seeds.length === 0) {
+    return { distKm, stress };
+  }
+
+  const maxSteps = Math.ceil(maxDistanceKm / edgeKm);
+  const { neighborOffsets, neighbors } = mesh;
+  const visitedStep = new Int32Array(n);
+  visitedStep.fill(-1);
+  const queue = new Int32Array(n);
+  let head = 0;
+  let tail = 0;
+
+  for (let s = 0; s < seeds.length; s++) {
+    const v = seeds[s];
+    if (visitedStep[v] === -1) {
+      visitedStep[v] = 0;
+      distKm[v] = 0;
+      stress[v] = seedStrength[s];
+      queue[tail++] = v;
+    } else if (seedStrength[s] > stress[v]) {
+      stress[v] = seedStrength[s];
+    }
+  }
+
+  while (head < tail) {
+    const u = queue[head++];
+    const step = visitedStep[u];
+    if (step >= maxSteps) continue;
+    const nextStep = step + 1;
+    const nextKm = nextStep * edgeKm;
+    const start = neighborOffsets[u];
+    const end = neighborOffsets[u + 1];
+    for (let e = start; e < end; e++) {
+      const v = neighbors[e];
+      if (visitedStep[v] === -1) {
+        visitedStep[v] = nextStep;
+        distKm[v] = nextKm;
+        stress[v] = stress[u];
+        queue[tail++] = v;
+      }
+    }
+  }
+
+  return { distKm, stress };
+}
+
+/** 海洋プレート上にホットスポット火山列（ハワイ諸島型）を生成 */
+function computeHotspots(
+  mesh: SphericalMesh,
+  crustType: Uint8Array,
+  plateVelocity: Float32Array,
+  rng: SeededRng
+): Float32Array {
+  const n = mesh.vertexCount;
+  const { positions } = mesh;
+  const boost = new Float32Array(n);
+
+  const hotspotCount = rng.int(4, 7);
+  const plumes: Array<{ x: number; y: number; z: number; radiusRad: number; height: number }> = [];
+
+  for (let h = 0; h < hotspotCount; h++) {
+    // 海洋地殻上の頂点をランダムに選ぶ
+    let seedIdx = -1;
+    for (let tries = 0; tries < 40; tries++) {
+      const idx = rng.int(0, n - 1);
+      if (crustType[idx] === 0) {
+        seedIdx = idx;
+        break;
+      }
+    }
+    if (seedIdx === -1) continue;
+
+    let px = positions[seedIdx * 3];
+    let py = positions[seedIdx * 3 + 1];
+    let pz = positions[seedIdx * 3 + 2];
+    let vx = plateVelocity[seedIdx * 3];
+    let vy = plateVelocity[seedIdx * 3 + 1];
+    let vz = plateVelocity[seedIdx * 3 + 2];
+    const vLen = Math.hypot(vx, vy, vz);
+    if (vLen < 0.05) continue;
+    vx /= vLen;
+    vy /= vLen;
+    vz /= vLen;
+
+    // プレート移動方向に沿って 5〜7 個の火山島〜海山列を配置
+    const chainLen = rng.int(5, 7);
+    const stepRad = rng.range(0.025, 0.042);
+    for (let k = 0; k < chainLen; k++) {
+      const ageFactor = Math.exp(-k * 0.28);
+      plumes.push({
+        x: px,
+        y: py,
+        z: pz,
+        radiusRad: rng.range(0.022, 0.036) * (0.7 + 0.3 * ageFactor),
+        height: rng.range(4300, 5800) * ageFactor,
+      });
+      // 球面上で速度方向へ一歩進める
+      const nx = px + vx * stepRad;
+      const ny = py + vy * stepRad;
+      const nz = pz + vz * stepRad;
+      const inv = 1 / Math.hypot(nx, ny, nz);
+      px = nx * inv;
+      py = ny * inv;
+      pz = nz * inv;
+    }
+  }
+
+  for (let i = 0; i < n; i++) {
+    if (crustType[i] !== 0) continue;
+    const x = positions[i * 3];
+    const y = positions[i * 3 + 1];
+    const z = positions[i * 3 + 2];
+    let add = 0;
+    for (let p = 0; p < plumes.length; p++) {
+      const pl = plumes[p];
+      const dot = x * pl.x + y * pl.y + z * pl.z;
+      if (dot < 0.96) continue;
+      const dist = Math.acos(Math.min(1, dot));
+      if (dist < pl.radiusRad * 2.6) {
+        const g = Math.exp(-Math.pow(dist / pl.radiusRad, 2));
+        add = Math.max(add, pl.height * g);
+      }
+    }
+    boost[i] = add;
+  }
+
+  return boost;
+}
+
+/**
+ * 陸地比率を targetLandRatio 付近へ自然収束させる。
+ * 大陸棚の自然な段差を壊さないようシフト幅に上限を設ける。
+ */
+function calibrateSeaLevel(elevation: Float32Array, targetLandRatio: number): void {
+  const n = elevation.length;
+  const sorted = Float32Array.from(elevation).sort();
+  const targetIdx = Math.min(
+    n - 1,
+    Math.max(0, Math.floor(n * (1 - targetLandRatio)))
+  );
+  const rawShift = -sorted[targetIdx];
+  // 過度に海面を動かしすぎないよう ±900m 以内に制限
+  const clampedShift = Math.max(-900, Math.min(900, rawShift));
+  for (let i = 0; i < n; i++) {
+    elevation[i] += clampedShift;
+  }
+}
+
+function finalizeAndComputeStats(
+  elevation: Float32Array,
+  _crustType: Uint8Array,
+  plates: PlateInfo[],
+  vertexCount: number,
+  triangleCount: number,
+  generationTimeMs: number
+): WorldStats {
+  let landCount = 0;
+  let shelfCount = 0;
+  let minElev = Infinity;
+  let maxElev = -Infinity;
+  let landSum = 0;
+  let oceanSum = 0;
+  let oceanCount = 0;
+
+  for (let i = 0; i < vertexCount; i++) {
+    const h = Math.max(-11000, Math.min(8850, elevation[i]));
+    elevation[i] = h;
+    if (h < minElev) minElev = h;
+    if (h > maxElev) maxElev = h;
+    if (h >= 0) {
+      landCount++;
+      landSum += h;
+    } else {
+      oceanCount++;
+      oceanSum += h;
+      if (h >= -250) {
+        shelfCount++;
+      }
+    }
+  }
+
+  let continentalPlateCount = 0;
+  let oceanicPlateCount = 0;
+  for (const p of plates) {
+    if (p.crustType === "continental") continentalPlateCount++;
+    else oceanicPlateCount++;
+  }
+
+  return {
+    vertexCount,
+    triangleCount,
+    landRatio: landCount / vertexCount,
+    oceanRatio: oceanCount / vertexCount,
+    shelfRatio: shelfCount / vertexCount,
+    minElevationMeters: Math.round(minElev),
+    maxElevationMeters: Math.round(maxElev),
+    meanLandElevationMeters: landCount > 0 ? Math.round(landSum / landCount) : 0,
+    meanOceanDepthMeters: oceanCount > 0 ? Math.round(oceanSum / oceanCount) : 0,
+    continentalPlateCount,
+    oceanicPlateCount,
+    generationTimeMs: Math.round(generationTimeMs),
+  };
+}
