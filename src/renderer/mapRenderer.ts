@@ -41,6 +41,8 @@ export interface PointInspection {
   lonDeg: number;
   elevationMeters: number;
   plateId: number;
+  plateCode: string;
+  plateScaleLabel: string;
   plateCrustLabel: string;
   localCrustLabel: string;
   boundaryLabel: string;
@@ -501,6 +503,8 @@ export function inspectMapPoint(
     lonDeg,
     elevationMeters,
     plateId: pid,
+    plateCode: plate?.scale === "micro" ? `M${pid + 1}` : `P${pid + 1}`,
+    plateScaleLabel: plate?.scale === "micro" ? "小規模" : "主要",
     plateCrustLabel: plate?.crustType === "continental" ? "大陸性プレート" : "海洋性プレート",
     localCrustLabel: isCont ? "大陸地殻" : "海洋地殻",
     boundaryLabel: formatBoundaryLabel(bType),
@@ -554,6 +558,11 @@ function drawPlateVelocityArrows(
   ctx.lineWidth = 2;
 
   for (const plate of world.plates) {
+    if (plate.vertexCount === 0) continue;
+    const isMicro = plate.scale === "micro";
+    // 極小マイクロプレートは矢印の過密を避けてスキップ
+    if (isMicro && plate.vertexCount < 90) continue;
+
     const [rx, ry, rz] = plate.center;
     const lat = Math.asin(Math.max(-1, Math.min(1, ry)));
     const lon = Math.atan2(rz, rx);
@@ -578,14 +587,24 @@ function drawPlateVelocityArrows(
 
     const x = ((lon + Math.PI) / TWO_PI) * width;
     const y = ((HALF_PI - lat) / Math.PI) * height;
-    const scale = 34;
-    drawArrow(ctx, x, y, vEast * scale, -vNorth * scale, 7);
 
-    ctx.font = "600 11px system-ui, sans-serif";
-    ctx.fillStyle = "rgba(10, 14, 24, 0.78)";
-    ctx.fillText(`P${plate.id + 1}`, x + 5, y - 5);
-    ctx.fillStyle = "rgba(255, 255, 255, 0.95)";
-    ctx.fillText(`P${plate.id + 1}`, x + 4, y - 6);
+    if (isMicro) {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.58)";
+      ctx.fillStyle = "rgba(255, 255, 255, 0.58)";
+      ctx.lineWidth = 1.25;
+      drawArrow(ctx, x, y, vEast * 18, -vNorth * 18, 4.5);
+    } else {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.94)";
+      ctx.fillStyle = "rgba(255, 255, 255, 0.94)";
+      ctx.lineWidth = 2;
+      drawArrow(ctx, x, y, vEast * 34, -vNorth * 34, 7);
+
+      ctx.font = "600 11px system-ui, sans-serif";
+      ctx.fillStyle = "rgba(10, 14, 24, 0.8)";
+      ctx.fillText(`P${plate.id + 1}`, x + 5, y - 5);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.96)";
+      ctx.fillText(`P${plate.id + 1}`, x + 4, y - 6);
+    }
   }
 
   ctx.restore();

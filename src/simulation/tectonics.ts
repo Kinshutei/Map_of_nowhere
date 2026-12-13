@@ -115,6 +115,8 @@ export interface TectonicsBaseStats {
   maxElevationMeters: number;
   meanLandElevationMeters: number;
   meanOceanDepthMeters: number;
+  majorPlateCount: number;
+  microPlateCount: number;
   continentalPlateCount: number;
   oceanicPlateCount: number;
 }
@@ -152,24 +154,43 @@ export function generateTectonics(
   const { positions, neighborOffsets, neighbors } = mesh;
   const edgeKm = mesh.meanEdgeLengthRad * EARTH_RADIUS_KM;
 
-  // 1. プレートシード選定とノイズ重み付き成長
-  onProgress?.("プレート分割を計算中", 0.15);
-  const plateCount = Math.max(6, Math.min(24, Math.round(params.plateCount)));
-  const plateSeeds = pickPlateSeeds(mesh, plateCount, rng);
-  const plateGrowthSpeed = new Float32Array(plateCount);
-  for (let p = 0; p < plateCount; p++) {
-    // 地球のように大プレート(太平洋・ユーラシア)と中・小プレート(ナスカ・フィリピン海等)が混在する速度比
-    plateGrowthSpeed[p] = p < Math.ceil(plateCount * 0.45)
+  // 1. 主要プレート分割と、その合間（境界沿い）への小規模（マイクロ）プレート切り出し
+  onProgress?.("主要・小規模プレート分割を計算中", 0.15);
+  const majorCount = Math.max(6, Math.min(24, Math.round(params.plateCount)));
+  const requestedMicroCount = Math.max(0, Math.min(60, Math.round(params.microPlateCount)));
+  const majorSeeds = pickPlateSeeds(mesh, majorCount, rng);
+  const majorGrowthSpeed = new Float32Array(majorCount);
+  for (let p = 0; p < majorCount; p++) {
+    // 地球のように大プレート(太平洋・ユーラシア)と中規模プレート(ナスカ・フィリピン海等)が混在する速度比
+    majorGrowthSpeed[p] = p < Math.ceil(majorCount * 0.45)
       ? rng.range(0.68, 0.92)
       : rng.range(1.05, 1.48);
   }
 
-  const plateIds = growPlates(mesh, plateSeeds, plateGrowthSpeed, plateNoise);
+  const plateIds = growPlates(mesh, majorSeeds, majorGrowthSpeed, plateNoise);
   smoothPlateIslands(mesh, plateIds);
 
+  // 主要プレート同士の境界沿い（合間）から小規模プレートを切り出す
+  const microParentMajorIds = carveMicroPlates(
+    mesh,
+    plateIds,
+    majorSeeds,
+    majorCount,
+    requestedMicroCount,
+    edgeKm,
+    plateNoise,
+    rng
+  );
+  if (microParentMajorIds.length > 0) {
+    smoothPlateIslands(mesh, plateIds);
+  }
+
+  const microCount = microParentMajorIds.length;
+  const totalPlateCount = majorCount + microCount;
+
   // プレート面積（頂点数）と重心を算出
-  const plateCounts = new Uint32Array(plateCount);
-  const plateCenterSum = new Float64Array(plateCount * 3);
+  const plateCounts = new Uint32Array(totalPlateCount);
+  const plateCenterSum = new Float64Array(totalPlateCount * 3);
   for (let i = 0; i < n; i++) {
     const p = plateIds[i];
     plateCounts[p]++;
@@ -180,49 +201,84 @@ export function generateTectonics(
 
   // 2. 各プレートの地殻属性・オイラー回転軸・角速度を設定
   onProgress?.("大陸地殻と海洋地殻を形成中", 0.3);
-  const sortedPlateOrder = Array.from({ length: plateCount }, (_, i) => i).sort(
+  const sortedMajorOrder = Array.from({ length: majorCount }, (_, i) => i).sort(
     (a, b) => plateCounts[b] - plateCounts[a]
   );
 
-  // 最大プレートの1つは太平洋的な巨大海洋プレートにしやすい確率を上げつつ、
-  // 全体の約半分が大陸塊を持つプレートになるように配分
-  const plateIsContinental = new Uint8Array(plateCount);
-  const targetContPlates = Math.max(3, Math.round(plateCount * 0.52));
+  // 主要プレートの最大級の1つは太平洋的な巨大海洋プレートにしやすくしつつ、
+  // 主要プレートの約半分が大陸塊を持つプレートになるように配分
+  const plateIsContinental = new Uint8Array(totalPlateCount);
+  const targetContMajor = Math.max(3, Math.round(majorCount * 0.52));
   let assignedCont = 0;
-  for (let rank = 0; rank < plateCount; rank++) {
-    const pid = sortedPlateOrder[rank];
+  for (let rank = 0; rank < majorCount; rank++) {
+    const pid = sortedMajorOrder[rank];
     if (rank === 0 && rng.next() < 0.65) {
-      // 最大プレートを巨大海洋プレート（太平洋型）にする
       plateIsContinental[pid] = 0;
       continue;
     }
-    const remaining = plateCount - rank;
-    const needed = targetContPlates - assignedCont;
+    const remaining = majorCount - rank;
+    const needed = targetContMajor - assignedCont;
     if (needed > 0 && (needed >= remaining || rng.next() < needed / remaining + 0.12)) {
       plateIsContinental[pid] = 1;
       assignedCont++;
     }
   }
 
+  // 小規模プレートは親主要プレートの地殻属性をベースに一部独立（大陸断片や背弧海盆）
+  for (let m = 0; m < microCount; m++) {
+    const pid = majorCount + m;
+    const parent = microParentMajorIds[m];
+    const parentIsCont = plateIsContinental[parent] === 1;
+    plateIsContinental[pid] = rng.next() < 0.72 ? (parentIsCont ? 1 : 0) : parentIsCont ? 0 : 1;
+  }
+
   const plates: PlateInfo[] = [];
-  for (let p = 0; p < plateCount; p++) {
+  for (let p = 0; p < majorCount; p++) {
     const cx = plateCenterSum[p * 3];
     const cy = plateCenterSum[p * 3 + 1];
     const cz = plateCenterSum[p * 3 + 2];
     const cLen = Math.hypot(cx, cy, cz) || 1;
     const axis = rng.unitVector3();
-    // 海洋プレートは沈み込みスラブの引っ張りによりやや速く動きやすい傾向を反映
     const speed = plateIsContinental[p]
       ? rng.range(0.32, 0.78)
       : rng.range(0.55, 1.05);
     plates.push({
       id: p,
+      scale: "major",
       crustType: plateIsContinental[p] ? "continental" : "oceanic",
       eulerAxis: axis,
       angularSpeed: speed,
       center: [cx / cLen, cy / cLen, cz / cLen],
       vertexCount: plateCounts[p],
       color: PLATE_PALETTE[p % PLATE_PALETTE.length],
+    });
+  }
+
+  // 小規模プレートは親主要プレートの回転運動に局所的な独自摂動を加える
+  for (let m = 0; m < microCount; m++) {
+    const pid = majorCount + m;
+    const parent = plates[microParentMajorIds[m]];
+    const cx = plateCenterSum[pid * 3];
+    const cy = plateCenterSum[pid * 3 + 1];
+    const cz = plateCenterSum[pid * 3 + 2];
+    const cLen = Math.hypot(cx, cy, cz) || 1;
+
+    const perturbDir = rng.unitVector3();
+    const perturbMag = rng.range(0.18, 0.42);
+    const wx = parent.eulerAxis[0] * parent.angularSpeed + perturbDir[0] * perturbMag;
+    const wy = parent.eulerAxis[1] * parent.angularSpeed + perturbDir[1] * perturbMag;
+    const wz = parent.eulerAxis[2] * parent.angularSpeed + perturbDir[2] * perturbMag;
+    const wLen = Math.hypot(wx, wy, wz) || 0.25;
+
+    plates.push({
+      id: pid,
+      scale: "micro",
+      crustType: plateIsContinental[pid] ? "continental" : "oceanic",
+      eulerAxis: [wx / wLen, wy / wLen, wz / wLen],
+      angularSpeed: Math.min(1.15, wLen),
+      center: [cx / cLen, cy / cLen, cz / cLen],
+      vertexCount: plateCounts[pid],
+      color: microPlateColor(m),
     });
   }
 
@@ -745,13 +801,17 @@ function generateCrustDistribution(
     return [ox / len, oy / len, oz / len];
   });
 
-  // 大陸プレートごとの陸塊サイズ多様性
-  const plateBias = plates.map((p) =>
-    p.crustType === "continental" ? rng.range(0.18, 0.52) : rng.range(-0.95, -0.62)
-  );
+  // プレートごとの陸塊サイズ多様性
+  const plateBias = plates.map((p) => {
+    if (p.scale === "micro") {
+      return p.crustType === "continental" ? rng.range(0.08, 0.44) : rng.range(-0.88, -0.45);
+    }
+    return p.crustType === "continental" ? rng.range(0.18, 0.52) : rng.range(-0.95, -0.62);
+  });
 
   for (let i = 0; i < n; i++) {
     const p = plateIds[i];
+    const plate = plates[p];
     const x = positions[i * 3];
     const y = positions[i * 3 + 1];
     const z = positions[i * 3 + 2];
@@ -766,12 +826,11 @@ function generateCrustDistribution(
     const wz = z + 0.22 * noise.fbm(x * 1.9, y * 1.9, z * 1.9 + 2.8, 3);
     const shape = noise.fbm(wx * 2.1, wy * 2.1, wz * 2.1, 4);
 
-    if (plates[p].crustType === "continental") {
-      // クラトン中心に近いほど大陸地殻になりやすいが、離れると受動的縁辺（海洋部）が現れる
-      const radialFalloff = Math.exp(-Math.pow(angDist / 0.85, 2));
-      score[i] = plateBias[p] + 0.58 * radialFalloff + 0.52 * shape;
+    if (plate.crustType === "continental") {
+      const radius = plate.scale === "micro" ? 0.35 : 0.85;
+      const radialFalloff = Math.exp(-Math.pow(angDist / radius, 2));
+      score[i] = plateBias[p] + (plate.scale === "micro" ? 0.42 : 0.58) * radialFalloff + 0.52 * shape;
     } else {
-      // 海洋プレートは基本海洋地殻だが、稀に微小大陸（マダガスカル・ニュージーランド型）が生じる余地を残す
       score[i] = plateBias[p] + 0.42 * shape;
     }
   }
@@ -1054,9 +1113,14 @@ function finalizeAndComputeStats(
     }
   }
 
+  let majorPlateCount = 0;
+  let microPlateCount = 0;
   let continentalPlateCount = 0;
   let oceanicPlateCount = 0;
   for (const p of plates) {
+    if (p.vertexCount === 0) continue;
+    if (p.scale === "major") majorPlateCount++;
+    else microPlateCount++;
     if (p.crustType === "continental") continentalPlateCount++;
     else oceanicPlateCount++;
   }
@@ -1071,7 +1135,167 @@ function finalizeAndComputeStats(
     maxElevationMeters: Math.round(maxElev),
     meanLandElevationMeters: landCount > 0 ? Math.round(landSum / landCount) : 0,
     meanOceanDepthMeters: oceanCount > 0 ? Math.round(oceanSum / oceanCount) : 0,
+    majorPlateCount,
+    microPlateCount,
     continentalPlateCount,
     oceanicPlateCount,
   };
+}
+
+/**
+ * 主要プレート同士の境界沿い（合間）に、限定半径の小規模（マイクロ）プレートを切り出す。
+ * 戻り値は各マイクロプレートの親主要プレート ID 配列。
+ */
+function carveMicroPlates(
+  mesh: SphericalMesh,
+  plateIds: Uint8Array,
+  majorSeeds: number[],
+  majorCount: number,
+  microCount: number,
+  edgeKm: number,
+  noise: SimplexNoise3D,
+  rng: SeededRng
+): number[] {
+  if (microCount <= 0) return [];
+  const n = mesh.vertexCount;
+  const { positions, neighborOffsets, neighbors } = mesh;
+
+  // 主要プレートのシード近傍は保護して主要プレート消滅を防ぐ
+  const protectedVertex = new Uint8Array(n);
+  for (let s = 0; s < majorSeeds.length; s++) {
+    const v = majorSeeds[s];
+    protectedVertex[v] = 1;
+    for (let e = neighborOffsets[v]; e < neighborOffsets[v + 1]; e++) {
+      protectedVertex[neighbors[e]] = 1;
+    }
+  }
+
+  // 主要プレート同士の境界頂点を収集
+  const boundaryVertices: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (protectedVertex[i]) continue;
+    const pi = plateIds[i];
+    const start = neighborOffsets[i];
+    const end = neighborOffsets[i + 1];
+    for (let e = start; e < end; e++) {
+      if (plateIds[neighbors[e]] !== pi) {
+        boundaryVertices.push(i);
+        break;
+      }
+    }
+  }
+  if (boundaryVertices.length === 0) return [];
+
+  // 境界頂点群から適度な間隔を保ちながらマイクロプレートのシードを選定
+  const microSeeds: number[] = [];
+  const parentMajorIds: number[] = [];
+  const maxSeeds = Math.min(microCount, boundaryVertices.length);
+
+  const firstIdx = boundaryVertices[rng.int(0, boundaryVertices.length - 1)];
+  microSeeds.push(firstIdx);
+  parentMajorIds.push(plateIds[firstIdx]);
+
+  const candidatesPerMicro = 36;
+  while (microSeeds.length < maxSeeds) {
+    let bestCand = -1;
+    let bestScore = -1;
+    for (let c = 0; c < candidatesPerMicro; c++) {
+      const idx = boundaryVertices[rng.int(0, boundaryVertices.length - 1)];
+      const x = positions[idx * 3];
+      const y = positions[idx * 3 + 1];
+      const z = positions[idx * 3 + 2];
+      let minDist = Infinity;
+      for (let s = 0; s < microSeeds.length; s++) {
+        const si = microSeeds[s];
+        const dot =
+          x * positions[si * 3] +
+          y * positions[si * 3 + 1] +
+          z * positions[si * 3 + 2];
+        const dist = Math.acos(Math.max(-1, Math.min(1, dot)));
+        if (dist < minDist) minDist = dist;
+      }
+      const score = minDist * rng.range(0.84, 1.16);
+      if (score > bestScore) {
+        bestScore = score;
+        bestCand = idx;
+      }
+    }
+    if (bestCand < 0) break;
+    microSeeds.push(bestCand);
+    parentMajorIds.push(plateIds[bestCand]);
+  }
+
+  // 各マイクロプレートを実距離 300〜680km 程度の限定半径で同時成長させて切り出す
+  const actualCount = microSeeds.length;
+  const maxRadiusKm = new Float32Array(actualCount);
+  for (let m = 0; m < actualCount; m++) {
+    maxRadiusKm[m] = rng.range(280, 680);
+  }
+
+  const bestKm = new Float32Array(n);
+  bestKm.fill(Infinity);
+  const heap = new MinHeap(actualCount * 64);
+
+  for (let m = 0; m < actualCount; m++) {
+    const v = microSeeds[m];
+    const pid = majorCount + m;
+    plateIds[v] = pid;
+    bestKm[v] = 0;
+    heap.push(0, v);
+  }
+
+  while (heap.size > 0) {
+    const u = heap.pop();
+    const pid = plateIds[u];
+    const mIdx = pid - majorCount;
+    if (mIdx < 0 || mIdx >= actualCount) continue;
+    const baseKm = bestKm[u];
+    const limitKm = maxRadiusKm[mIdx];
+
+    const start = neighborOffsets[u];
+    const end = neighborOffsets[u + 1];
+    for (let e = start; e < end; e++) {
+      const v = neighbors[e];
+      if (protectedVertex[v]) continue;
+      const vx = positions[v * 3];
+      const vy = positions[v * 3 + 1];
+      const vz = positions[v * 3 + 2];
+      const warp = 1 + 0.5 * noise.fbm(vx * 5.2, vy * 5.2, vz * 5.2, 2);
+      const nextKm = baseKm + edgeKm * Math.max(0.35, warp);
+      if (nextKm <= limitKm && nextKm < bestKm[v]) {
+        bestKm[v] = nextKm;
+        plateIds[v] = pid;
+        heap.push(nextKm, v);
+      }
+    }
+  }
+
+  return parentMajorIds;
+}
+
+/** 黄金角ベースの多様な色生成（40〜60 枚の小規模プレートを識別しやすくする） */
+function microPlateColor(index: number): [number, number, number] {
+  const hue = (index * 137.508 + 23) % 360;
+  const sat = 0.52 + ((index % 3) * 0.08);
+  const light = 0.58 + (((index >> 1) % 3) - 1) * 0.06;
+  return hslToRgb(hue / 360, sat, light);
+}
+
+function hslToRgb(h: number, s: number, l: number): [number, number, number] {
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  const hue2rgb = (t: number) => {
+    let tt = t;
+    if (tt < 0) tt += 1;
+    if (tt > 1) tt -= 1;
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+    if (tt < 1 / 2) return q;
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+    return p;
+  };
+  return [
+    Math.round(hue2rgb(h + 1 / 3) * 255),
+    Math.round(hue2rgb(h) * 255),
+    Math.round(hue2rgb(h - 1 / 3) * 255),
+  ];
 }

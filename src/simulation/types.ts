@@ -1,4 +1,5 @@
 export type PlateCrustType = "continental" | "oceanic";
+export type PlateScale = "major" | "micro";
 
 export const BOUNDARY_NONE = 0;
 export const BOUNDARY_CONVERGENT_COLLISION = 1; // 大陸×大陸（ヒマラヤ型造山帯）
@@ -12,8 +13,10 @@ export interface TectonicsParams {
   seed: string;
   /** 正二十面体の細分割レベル (5=10,242頂点, 6=40,962頂点) */
   subdivision: number;
-  /** プレート総数 (地球は主要7 + 小多数 = 14〜16程度) */
+  /** 主要プレート数 (地球は約 14 枚) */
   plateCount: number;
+  /** 小規模（マイクロ）プレート数 (地球は大プレートの合間に約 40 枚) */
+  microPlateCount: number;
   /** 目標とする陸地比率 (0.15〜0.55, 地球は約0.29) */
   targetLandRatio: number;
   /** 造山活動の強さ (0.5〜1.6, 地球標準=1.0) */
@@ -24,12 +27,14 @@ export const DEFAULT_TECTONICS_PARAMS: TectonicsParams = {
   seed: "earth-alt-001",
   subdivision: 6,
   plateCount: 14,
+  microPlateCount: 40,
   targetLandRatio: 0.29,
   tectonicIntensity: 1.0,
 };
 
 export interface PlateInfo {
   id: number;
+  scale: PlateScale;
   crustType: PlateCrustType;
   /** オイラー回転ベクトル (角速度 rad/単位時間) */
   eulerAxis: [number, number, number];
@@ -52,6 +57,8 @@ export interface WorldStats {
   maxElevationMeters: number;
   meanLandElevationMeters: number;
   meanOceanDepthMeters: number;
+  majorPlateCount: number;
+  microPlateCount: number;
   continentalPlateCount: number;
   oceanicPlateCount: number;
   meanGlobalTempC: number;

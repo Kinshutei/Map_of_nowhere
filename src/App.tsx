@@ -355,7 +355,7 @@ export function App() {
 
           <label className="control">
             <div className="control-head">
-              <span>プレート数</span>
+              <span>主要プレート数（地球 約14枚）</span>
               <span>{params.plateCount} 枚</span>
             </div>
             <input
@@ -366,6 +366,23 @@ export function App() {
               value={params.plateCount}
               onChange={(e) =>
                 setParams({ ...params, plateCount: Number(e.target.value) })
+              }
+            />
+          </label>
+
+          <label className="control">
+            <div className="control-head">
+              <span>小規模プレート数（地球 約40枚）</span>
+              <span>{params.microPlateCount} 枚</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={60}
+              step={1}
+              value={params.microPlateCount}
+              onChange={(e) =>
+                setParams({ ...params, microPlateCount: Number(e.target.value) })
               }
             />
           </label>
@@ -457,7 +474,13 @@ export function App() {
                 </dd>
               </div>
               <div>
-                <dt>プレート内訳</dt>
+                <dt>プレート規模</dt>
+                <dd>
+                  主要 {stats.majorPlateCount} / 小規模 {stats.microPlateCount}
+                </dd>
+              </div>
+              <div>
+                <dt>プレート地殻別</dt>
                 <dd>
                   大陸性 {stats.continentalPlateCount} / 海洋性 {stats.oceanicPlateCount}
                 </dd>
@@ -718,7 +741,7 @@ export function App() {
                   <div>
                     <dt>所属プレート</dt>
                     <dd>
-                      P{inspection.plateId + 1}（{inspection.plateCrustLabel}）
+                      {inspection.plateCode}（{inspection.plateScaleLabel}・{inspection.plateCrustLabel}）
                     </dd>
                   </div>
                   <div>
