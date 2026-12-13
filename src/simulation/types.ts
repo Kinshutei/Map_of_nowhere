@@ -9,6 +9,10 @@ export const BOUNDARY_DIVERGENT_RIDGE = 4; // 海洋発散（中央海嶺）
 export const BOUNDARY_DIVERGENT_RIFT = 5; // 大陸発散（大地溝帯・リフト）
 export const BOUNDARY_TRANSFORM = 6; // トランスフォーム断層
 
+export const WATER_BODY_NONE = 0;
+export const WATER_BODY_FRESHWATER_LAKE = 1; // 淡水湖（湿潤盆地・地溝湖など）
+export const WATER_BODY_SALT_LAKE = 2; // 塩湖・内陸湖（乾燥盆地）
+
 export interface TectonicsParams {
   seed: string;
   /** 正二十面体の細分割レベル (5=10,242頂点, 6=40,962頂点) */
@@ -21,6 +25,8 @@ export interface TectonicsParams {
   targetLandRatio: number;
   /** 造山活動の強さ (0.5〜1.6, 地球標準=1.0) */
   tectonicIntensity: number;
+  /** 水力侵食の強さ (0.0〜1.5, 地球標準=1.0) */
+  erosionIntensity: number;
 }
 
 export const DEFAULT_TECTONICS_PARAMS: TectonicsParams = {
@@ -30,6 +36,7 @@ export const DEFAULT_TECTONICS_PARAMS: TectonicsParams = {
   microPlateCount: 40,
   targetLandRatio: 0.29,
   tectonicIntensity: 1.0,
+  erosionIntensity: 1.0,
 };
 
 export interface PlateInfo {
@@ -65,6 +72,9 @@ export interface WorldStats {
   meanLandTempC: number;
   meanLandPrecipMm: number;
   aridLandRatio: number;
+  lakeLandRatio: number;
+  majorRiverSegments: number;
+  maxRiverFluxM3s: number;
   generationTimeMs: number;
 }
 
@@ -122,6 +132,12 @@ export interface WorldTectonicsData {
   currentNorth: Float32Array;
   /** 海流温度異常 (°C, 正=暖流, 負=寒流, 沿岸陸地にも影響値が入る) */
   oceanTempAnomalyC: Float32Array;
+  /** 河川流量 (m³/s 相当、海洋は 0) */
+  riverFluxM3s: Float32Array;
+  /** 水域区分 (WATER_BODY_* 定数: 0=なし, 1=淡水湖, 2=塩湖) */
+  waterBodyType: Uint8Array;
+  /** 河川セグメント配列: 5要素1組 [lon0, lat0, lon1, lat1, fluxM3s] */
+  riverSegments: Float32Array;
   /** プレート一覧 */
   plates: PlateInfo[];
   /** 生成結果の統計情報 */

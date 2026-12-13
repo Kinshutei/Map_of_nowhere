@@ -68,6 +68,9 @@ workerScope.onmessage = (event: MessageEvent<WorkerGenerateRequest>) => {
       data.currentEast.buffer,
       data.currentNorth.buffer,
       data.oceanTempAnomalyC.buffer,
+      data.riverFluxM3s.buffer,
+      data.waterBodyType.buffer,
+      data.riverSegments.buffer,
     ];
 
     const resultMsg: WorkerResultMessage = {

@@ -37,6 +37,7 @@ const LAYER_OPTIONS: ReadonlyArray<{ id: MapLayer; label: string }> = [
   { id: "temperature", label: "年平均気温" },
   { id: "precipitation", label: "年降水量" },
   { id: "currents", label: "風・海流" },
+  { id: "hydrology", label: "水系・流域" },
 ];
 
 function createRandomSeed(): string {
@@ -56,6 +57,7 @@ export function App() {
   const [viewMode, setViewMode] = useState<ViewMode>("2d");
   const [layer, setLayer] = useState<MapLayer>("terrain");
   const [showGraticule, setShowGraticule] = useState(true);
+  const [showHydrology, setShowHydrology] = useState(true);
   const [globeView, setGlobeView] = useState<GlobeViewState>(DEFAULT_GLOBE_VIEW);
   const [isDraggingGlobe, setIsDraggingGlobe] = useState(false);
 
@@ -157,14 +159,21 @@ export function App() {
   // 2D 地図キャンバスを描画し、そのまま 3D 地球儀テクスチャへ同期
   useEffect(() => {
     if (!mapCanvasRef.current || !world || !grid) return;
-    renderMapToCanvas(mapCanvasRef.current, world, grid, layer, showGraticule);
+    renderMapToCanvas(
+      mapCanvasRef.current,
+      world,
+      grid,
+      layer,
+      showGraticule,
+      showHydrology
+    );
     if (globeRendererRef.current) {
       globeRendererRef.current.uploadTexture(mapCanvasRef.current);
       if (viewMode === "3d") {
         globeRendererRef.current.render(globeView);
       }
     }
-  }, [world, grid, layer, showGraticule, viewMode, globeView]);
+  }, [world, grid, layer, showGraticule, showHydrology, viewMode, globeView]);
 
   // 3D 地球儀の視点変更時に再描画
   useEffect(() => {
@@ -272,7 +281,7 @@ export function App() {
       <aside className="sidebar">
         <header className="brand">
           <h1>Map of Nowhere</h1>
-          <p className="subtitle">フェーズ 2: 地殻・大気循環・海流・気候モデル</p>
+          <p className="subtitle">フェーズ 3: 地殻・気候・水力侵食・河川網モデル</p>
         </header>
 
         <section className="panel">
@@ -343,6 +352,14 @@ export function App() {
           <label className="checkbox-row">
             <input
               type="checkbox"
+              checked={showHydrology}
+              onChange={(e) => setShowHydrology(e.target.checked)}
+            />
+            <span>自然地形に河川・湖沼を表示</span>
+          </label>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
               checked={showGraticule}
               onChange={(e) => setShowGraticule(e.target.checked)}
             />
@@ -351,7 +368,7 @@ export function App() {
         </section>
 
         <section className="panel">
-          <h2>地殻パラメータ</h2>
+          <h2>地殻・地形パラメータ</h2>
 
           <label className="control">
             <div className="control-head">
@@ -429,6 +446,26 @@ export function App() {
 
           <label className="control">
             <div className="control-head">
+              <span>水力侵食の強さ</span>
+              <span>{params.erosionIntensity.toFixed(1)}x</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1.5}
+              step={0.1}
+              value={params.erosionIntensity}
+              onChange={(e) =>
+                setParams({
+                  ...params,
+                  erosionIntensity: Number(e.target.value),
+                })
+              }
+            />
+          </label>
+
+          <label className="control">
+            <div className="control-head">
               <span>球面メッシュ解像度</span>
               <span>{params.subdivision === 6 ? "標準 (40,962点)" : "軽量 (10,242点)"}</span>
             </div>
@@ -498,6 +535,14 @@ export function App() {
               <div>
                 <dt>乾燥帯（&lt;250mm 陸地比）</dt>
                 <dd>{(stats.aridLandRatio * 100).toFixed(1)}%</dd>
+              </div>
+              <div>
+                <dt>湖沼（陸地比）</dt>
+                <dd>{(stats.lakeLandRatio * 100).toFixed(1)}%</dd>
+              </div>
+              <div>
+                <dt>最大河川流量</dt>
+                <dd>{stats.maxRiverFluxM3s.toLocaleString()} m³/s</dd>
               </div>
               <div>
                 <dt>生成時間</dt>
@@ -679,6 +724,25 @@ export function App() {
                 陸上矢印: 卓越風（貿易風・偏西風・極東風）
               </span>
             </>
+          ) : layer === "hydrology" ? (
+            <>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#58ceff" }} />
+                主要河川・大河（流量に応じ太さ変化）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#38aef2" }} />
+                淡水湖（湿潤盆地・地溝湖）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#84d6d0" }} />
+                塩湖・内陸湖（乾燥盆地）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#266c98" }} />
+                大流域・多流量エリア
+              </span>
+            </>
           ) : (
             <>
               <span className="legend-item">
@@ -773,6 +837,15 @@ export function App() {
                   <div>
                     <dt>表層海流</dt>
                     <dd>{inspection.currentLabel ?? "—（陸上）"}</dd>
+                  </div>
+                  <div>
+                    <dt>水域・河川流量</dt>
+                    <dd>
+                      {inspection.waterBodyLabel}
+                      {inspection.riverFluxM3s > 0
+                        ? `（${inspection.riverFluxM3s.toLocaleString()} m³/s）`
+                        : ""}
+                    </dd>
                   </div>
                 </dl>
               </div>

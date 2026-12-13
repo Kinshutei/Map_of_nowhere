@@ -6,6 +6,9 @@ import {
   BOUNDARY_DIVERGENT_RIFT,
   BOUNDARY_NONE,
   BOUNDARY_TRANSFORM,
+  WATER_BODY_FRESHWATER_LAKE,
+  WATER_BODY_NONE,
+  WATER_BODY_SALT_LAKE,
   type WorldTectonicsData,
 } from "../simulation";
 
@@ -16,7 +19,8 @@ export type MapLayer =
   | "crust"
   | "temperature"
   | "precipitation"
-  | "currents";
+  | "currents"
+  | "hydrology";
 
 export interface BakedMapGrid {
   width: number;
@@ -34,6 +38,8 @@ export interface BakedMapGrid {
   currentEast: Float32Array;
   currentNorth: Float32Array;
   oceanTempAnomalyC: Float32Array;
+  riverFluxM3s: Float32Array;
+  waterBodyType: Uint8Array;
 }
 
 export interface PointInspection {
@@ -52,6 +58,8 @@ export interface PointInspection {
   precipitationMm: number;
   windLabel: string;
   currentLabel: string | null;
+  riverFluxM3s: number;
+  waterBodyLabel: string;
 }
 
 const TWO_PI = Math.PI * 2;
@@ -80,6 +88,8 @@ export function bakeEquirectangularGrid(
   const currentEast = new Float32Array(total);
   const currentNorth = new Float32Array(total);
   const oceanTempAnomalyC = new Float32Array(total);
+  const riverFluxM3s = new Float32Array(total);
+  const waterBodyType = new Uint8Array(total);
   const filled = new Uint8Array(total);
 
   const {
@@ -100,6 +110,8 @@ export function bakeEquirectangularGrid(
     currentEast: vCurE,
     currentNorth: vCurN,
     oceanTempAnomalyC: vOceanAnom,
+    riverFluxM3s: vFlux,
+    waterBodyType: vWaterBody,
   } = world;
 
   const lonToX = (lon: number) => ((lon + Math.PI) / TWO_PI) * width;
@@ -137,6 +149,7 @@ export function bakeEquirectangularGrid(
     const ce0 = vCurE[i0], ce1 = vCurE[i1], ce2 = vCurE[i2];
     const cn0 = vCurN[i0], cn1 = vCurN[i1], cn2 = vCurN[i2];
     const oa0 = vOceanAnom[i0], oa1 = vOceanAnom[i1], oa2 = vOceanAnom[i2];
+    const rf0 = vFlux[i0], rf1 = vFlux[i1], rf2 = vFlux[i2];
 
     for (let py = minY; py <= maxY; py++) {
       const cy = py + 0.5;
@@ -160,12 +173,14 @@ export function bakeEquirectangularGrid(
           currentEast[idx] = w0 * ce0 + w1 * ce1 + w2 * ce2;
           currentNorth[idx] = w0 * cn0 + w1 * cn1 + w2 * cn2;
           oceanTempAnomalyC[idx] = w0 * oa0 + w1 * oa1 + w2 * oa2;
+          riverFluxM3s[idx] = w0 * rf0 + w1 * rf1 + w2 * rf2;
 
-          // 離散属性（プレートID・地殻・境界）は重心重みが最大の頂点を採用
+          // 離散属性（プレートID・地殻・境界・水域）は重心重みが最大の頂点を採用
           const dom = w0 >= w1 && w0 >= w2 ? i0 : w1 >= w2 ? i1 : i2;
           plateId[idx] = vPlate[dom];
           crustType[idx] = vCrust[dom];
           boundaryType[idx] = vBound[dom];
+          waterBodyType[idx] = vWaterBody[dom];
         }
       }
     }
@@ -242,6 +257,8 @@ export function bakeEquirectangularGrid(
         currentEast[idx] = currentEast[srcIdx];
         currentNorth[idx] = currentNorth[srcIdx];
         oceanTempAnomalyC[idx] = oceanTempAnomalyC[srcIdx];
+        riverFluxM3s[idx] = riverFluxM3s[srcIdx];
+        waterBodyType[idx] = waterBodyType[srcIdx];
         filled[idx] = 1;
       }
     }
@@ -263,6 +280,8 @@ export function bakeEquirectangularGrid(
     currentEast,
     currentNorth,
     oceanTempAnomalyC,
+    riverFluxM3s,
+    waterBodyType,
   };
 }
 
@@ -274,7 +293,8 @@ export function renderMapToCanvas(
   world: WorldTectonicsData,
   grid: BakedMapGrid,
   layer: MapLayer,
-  showGraticule: boolean
+  showGraticule: boolean,
+  showHydrology = true
 ): void {
   const {
     width,
@@ -286,6 +306,8 @@ export function renderMapToCanvas(
     temperatureC,
     precipitationMm,
     oceanTempAnomalyC,
+    riverFluxM3s,
+    waterBodyType,
   } = grid;
 
   if (canvas.width !== width || canvas.height !== height) {
@@ -334,14 +356,54 @@ export function renderMapToCanvas(
       let b = 0;
 
       if (layer === "terrain") {
-        [r, g, b] = terrainHypsometricColor(h);
-        r *= shade;
-        g *= shade;
-        b *= shade;
-        if (isCoast) {
-          r = r * 0.68 + 18;
-          g = g * 0.68 + 26;
-          b = b * 0.68 + 34;
+        const wb = h >= 0 && showHydrology ? waterBodyType[idx] : WATER_BODY_NONE;
+        if (wb === WATER_BODY_FRESHWATER_LAKE) {
+          r = 46;
+          g = 128;
+          b = 186;
+        } else if (wb === WATER_BODY_SALT_LAKE) {
+          r = 104;
+          g = 176;
+          b = 184;
+        } else {
+          [r, g, b] = terrainHypsometricColor(h);
+          r *= shade;
+          g *= shade;
+          b *= shade;
+          if (isCoast) {
+            r = r * 0.68 + 18;
+            g = g * 0.68 + 26;
+            b = b * 0.68 + 34;
+          }
+        }
+      } else if (layer === "hydrology") {
+        if (h < 0) {
+          r = 11;
+          g = 22;
+          b = 44;
+        } else {
+          const wb = waterBodyType[idx];
+          if (wb === WATER_BODY_FRESHWATER_LAKE) {
+            r = 56;
+            g = 174;
+            b = 242;
+          } else if (wb === WATER_BODY_SALT_LAKE) {
+            r = 132;
+            g = 214;
+            b = 208;
+          } else {
+            // 陸地は流域流量の対数ヒートマップ + 暗め地形陰影
+            const fluxT = Math.max(0, Math.min(1, Math.log10(1 + riverFluxM3s[idx]) / 4.2));
+            const base = lerpRgb([36, 44, 54], [38, 108, 152], fluxT);
+            r = base[0] * (0.76 + 0.34 * Math.max(0, Math.min(1, light)));
+            g = base[1] * (0.76 + 0.34 * Math.max(0, Math.min(1, light)));
+            b = base[2] * (0.76 + 0.34 * Math.max(0, Math.min(1, light)));
+            if (isCoast) {
+              r = 96;
+              g = 122;
+              b = 148;
+            }
+          }
         }
       } else if (layer === "elevation") {
         [r, g, b] = scientificElevationColor(h);
@@ -456,6 +518,10 @@ export function renderMapToCanvas(
 
   ctx.putImageData(img, 0, 0);
 
+  if (layer === "hydrology" || (layer === "terrain" && showHydrology)) {
+    drawRiverNetwork(ctx, world, width, height, layer === "hydrology");
+  }
+
   if (showGraticule) {
     drawGraticule(ctx, width, height);
   }
@@ -498,6 +564,10 @@ export function inspectMapPoint(
         )
       : null;
 
+  const riverFluxM3s = elevationMeters >= 0 ? Math.round(grid.riverFluxM3s[idx]) : 0;
+  const wb = elevationMeters >= 0 ? grid.waterBodyType[idx] : WATER_BODY_NONE;
+  const waterBodyLabel = formatWaterBodyLabel(elevationMeters, wb, riverFluxM3s);
+
   return {
     latDeg,
     lonDeg,
@@ -514,7 +584,84 @@ export function inspectMapPoint(
     precipitationMm,
     windLabel,
     currentLabel,
+    riverFluxM3s,
+    waterBodyLabel,
   };
+}
+
+/** 河川セグメントを流量に応じた太さで描画（日付変更線跨ぎ対応） */
+function drawRiverNetwork(
+  ctx: CanvasRenderingContext2D,
+  world: WorldTectonicsData,
+  width: number,
+  height: number,
+  highlightMode: boolean
+): void {
+  const segs = world.riverSegments;
+  if (!segs || segs.length === 0) return;
+
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  const lonToX = (lon: number) => ((lon + Math.PI) / TWO_PI) * width;
+  const latToY = (lat: number) => ((HALF_PI - lat) / Math.PI) * height;
+
+  for (let i = 0; i < segs.length; i += 5) {
+    let lon0 = segs[i];
+    const lat0 = segs[i + 1];
+    let lon1 = segs[i + 2];
+    const lat1 = segs[i + 3];
+    const flux = segs[i + 4];
+
+    const logFactor = Math.max(0, Math.log10(Math.max(400, flux) / 400));
+    const lineWidth = Math.min(3.8, (highlightMode ? 1.0 : 0.75) + logFactor * 0.95);
+    const alpha = Math.min(0.95, (highlightMode ? 0.65 : 0.55) + logFactor * 0.22);
+
+    ctx.lineWidth = lineWidth;
+    ctx.strokeStyle = highlightMode
+      ? `rgba(88, 206, 255, ${alpha.toFixed(2)})`
+      : `rgba(38, 122, 198, ${alpha.toFixed(2)})`;
+
+    const wraps = Math.abs(lon1 - lon0) > Math.PI;
+    if (wraps) {
+      if (lon0 < 0) lon0 += TWO_PI;
+      if (lon1 < 0) lon1 += TWO_PI;
+    }
+
+    const x0 = lonToX(lon0);
+    const y0 = latToY(lat0);
+    const x1 = lonToX(lon1);
+    const y1 = latToY(lat1);
+
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+
+    if (wraps) {
+      ctx.beginPath();
+      ctx.moveTo(x0 - width, y0);
+      ctx.lineTo(x1 - width, y1);
+      ctx.stroke();
+    }
+  }
+
+  ctx.restore();
+}
+
+function formatWaterBodyLabel(
+  elevationMeters: number,
+  waterBodyType: number,
+  riverFluxM3s: number
+): string {
+  if (elevationMeters < 0) return "海洋";
+  if (waterBodyType === WATER_BODY_FRESHWATER_LAKE) return "淡水湖";
+  if (waterBodyType === WATER_BODY_SALT_LAKE) return "塩湖・内陸湖";
+  if (riverFluxM3s >= 10000) return "大河流域";
+  if (riverFluxM3s >= 1500) return "主要河川流域";
+  if (riverFluxM3s >= 450) return "支流・小河川";
+  return "一般陸地（分水嶺・斜面）";
 }
 
 function drawGraticule(
