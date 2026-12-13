@@ -11,8 +11,6 @@ import {
   type PlateInfo,
   type SphericalMesh,
   type TectonicsParams,
-  type WorldStats,
-  type WorldTectonicsData,
 } from "./types";
 
 const EARTH_RADIUS_KM = 6371;
@@ -107,12 +105,43 @@ class MinHeap {
 
 export type ProgressCallback = (stage: string, progress: number) => void;
 
+export interface TectonicsBaseStats {
+  vertexCount: number;
+  triangleCount: number;
+  landRatio: number;
+  oceanRatio: number;
+  shelfRatio: number;
+  minElevationMeters: number;
+  maxElevationMeters: number;
+  meanLandElevationMeters: number;
+  meanOceanDepthMeters: number;
+  continentalPlateCount: number;
+  oceanicPlateCount: number;
+}
+
+export interface TectonicsLayerResult {
+  params: TectonicsParams;
+  vertexCount: number;
+  triangleCount: number;
+  positions: Float32Array;
+  latitudes: Float32Array;
+  longitudes: Float32Array;
+  triangles: Uint32Array;
+  elevation: Float32Array;
+  plateIds: Uint8Array;
+  crustType: Uint8Array;
+  boundaryType: Uint8Array;
+  boundaryStress: Float32Array;
+  plateVelocity: Float32Array;
+  plates: PlateInfo[];
+  baseStats: TectonicsBaseStats;
+}
+
 export function generateTectonics(
   mesh: SphericalMesh,
   params: TectonicsParams,
   onProgress?: ProgressCallback
-): WorldTectonicsData {
-  const startTime = performance.now();
+): TectonicsLayerResult {
   const rng = new SeededRng(params.seed);
   const plateNoise = new SimplexNoise3D(`${params.seed}:plate`);
   const crustNoise = new SimplexNoise3D(`${params.seed}:crust`);
@@ -494,17 +523,16 @@ export function generateTectonics(
   // 9. 海面基準を目標陸地比に自然収束させる（二峰性分布を壊さない緩やかなキャリブレーション）
   calibrateSeaLevel(elevation, params.targetLandRatio);
 
-  // 10. 最終クランプと統計集計
-  const stats = finalizeAndComputeStats(
+  // 10. 最終クランプと地殻統計集計
+  const baseStats = finalizeAndComputeStats(
     elevation,
     crustType,
     plates,
     mesh.vertexCount,
-    mesh.triangleCount,
-    performance.now() - startTime
+    mesh.triangleCount
   );
 
-  onProgress?.("地殻シミュレーション完了", 1.0);
+  onProgress?.("地殻・標高モデル完了", 0.68);
 
   return {
     params,
@@ -521,7 +549,7 @@ export function generateTectonics(
     boundaryStress,
     plateVelocity,
     plates,
-    stats,
+    baseStats,
   };
 }
 
@@ -951,9 +979,8 @@ function finalizeAndComputeStats(
   _crustType: Uint8Array,
   plates: PlateInfo[],
   vertexCount: number,
-  triangleCount: number,
-  generationTimeMs: number
-): WorldStats {
+  triangleCount: number
+): TectonicsBaseStats {
   let landCount = 0;
   let shelfCount = 0;
   let minElev = Infinity;
@@ -998,6 +1025,5 @@ function finalizeAndComputeStats(
     meanOceanDepthMeters: oceanCount > 0 ? Math.round(oceanSum / oceanCount) : 0,
     continentalPlateCount,
     oceanicPlateCount,
-    generationTimeMs: Math.round(generationTimeMs),
   };
 }

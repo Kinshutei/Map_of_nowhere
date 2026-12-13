@@ -33,6 +33,9 @@ const LAYER_OPTIONS: ReadonlyArray<{ id: MapLayer; label: string }> = [
   { id: "elevation", label: "標高分布" },
   { id: "plates", label: "プレート・運動" },
   { id: "crust", label: "地殻構造" },
+  { id: "temperature", label: "年平均気温" },
+  { id: "precipitation", label: "年降水量" },
+  { id: "currents", label: "風・海流" },
 ];
 
 function createRandomSeed(): string {
@@ -268,7 +271,7 @@ export function App() {
       <aside className="sidebar">
         <header className="brand">
           <h1>Map of Nowhere</h1>
-          <p className="subtitle">フェーズ 1: プレートテクトニクス・地殻標高モデル</p>
+          <p className="subtitle">フェーズ 2: 地殻・大気循環・海流・気候モデル</p>
         </header>
 
         <section className="panel">
@@ -459,6 +462,20 @@ export function App() {
                 </dd>
               </div>
               <div>
+                <dt>平均気温（全球 / 陸地）</dt>
+                <dd>
+                  {stats.meanGlobalTempC.toFixed(1)}°C / {stats.meanLandTempC.toFixed(1)}°C
+                </dd>
+              </div>
+              <div>
+                <dt>陸地 平均降水量</dt>
+                <dd>{stats.meanLandPrecipMm.toLocaleString()} mm/年</dd>
+              </div>
+              <div>
+                <dt>乾燥帯（&lt;250mm 陸地比）</dt>
+                <dd>{(stats.aridLandRatio * 100).toFixed(1)}%</dd>
+              </div>
+              <div>
                 <dt>生成時間</dt>
                 <dd>{stats.generationTimeMs} ms</dd>
               </div>
@@ -564,6 +581,24 @@ export function App() {
               <span>
                 境界: <strong>{inspection.boundaryLabel}</strong>
               </span>
+              <span>
+                気温:{" "}
+                <strong>
+                  {inspection.temperatureC.toFixed(1)}°C（年較差 {inspection.tempRangeC}°C）
+                </strong>
+              </span>
+              <span>
+                年降水量:{" "}
+                <strong>{inspection.precipitationMm.toLocaleString()} mm</strong>
+              </span>
+              <span>
+                風: <strong>{inspection.windLabel}</strong>
+              </span>
+              {inspection.currentLabel && (
+                <span>
+                  海流: <strong>{inspection.currentLabel}</strong>
+                </span>
+              )}
             </div>
           ) : (
             <span className="inspector-hint">
@@ -615,6 +650,71 @@ export function App() {
               <span className="legend-item">
                 <i className="swatch" style={{ background: "#203c68" }} />
                 海洋地殻（深海・海嶺・海溝）
+              </span>
+            </>
+          ) : layer === "temperature" ? (
+            <>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#1e2a7c" }} />
+                極寒（-20°C以下）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#4c9ce0" }} />
+                寒冷（0°C付近・白線は0°C等温線）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#98d488" }} />
+                冷温帯（10°C）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#f4923a" }} />
+                暖温帯・亜熱帯（20°C）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#c62430" }} />
+                熱帯（28°C以上）
+              </span>
+            </>
+          ) : layer === "precipitation" ? (
+            <>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#a47640" }} />
+                砂漠（&lt;150 mm）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#d6b66c" }} />
+                ステップ・半乾燥（150〜350 mm）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#6ab268" }} />
+                温帯湿潤（350〜1,000 mm）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#2e9494" }} />
+                多雨林（1,000〜2,000 mm）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#1a4eac" }} />
+                極多雨・雨林（2,000 mm+）
+              </span>
+            </>
+          ) : layer === "currents" ? (
+            <>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#d44a30" }} />
+                暖流（水温上昇）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#122852" }} />
+                中立海域
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#1a86c6" }} />
+                寒流（水温低下）
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#fff2b2" }} />
+                陸上矢印: 卓越風（貿易風・偏西風・極東風）
               </span>
             </>
           ) : (

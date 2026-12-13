@@ -54,6 +54,10 @@ export interface WorldStats {
   meanOceanDepthMeters: number;
   continentalPlateCount: number;
   oceanicPlateCount: number;
+  meanGlobalTempC: number;
+  meanLandTempC: number;
+  meanLandPrecipMm: number;
+  aridLandRatio: number;
   generationTimeMs: number;
 }
 
@@ -95,6 +99,22 @@ export interface WorldTectonicsData {
   boundaryStress: Float32Array;
   /** 各頂点のプレート移動速度ベクトル [vx, vy, vz, ...] */
   plateVelocity: Float32Array;
+  /** 年平均気温 (°C) */
+  temperatureC: Float32Array;
+  /** 季節気温較差 (最暖月 - 最寒月, °C) */
+  tempRangeC: Float32Array;
+  /** 年降水量 (mm/年) */
+  precipitationMm: Float32Array;
+  /** 卓越風の東向き成分 (正=西風, 負=東風) */
+  windEast: Float32Array;
+  /** 卓越風の北向き成分 (正=南風/北向き, 負=北風/南向き) */
+  windNorth: Float32Array;
+  /** 表層海流の東向き成分 (陸地は 0) */
+  currentEast: Float32Array;
+  /** 表層海流の北向き成分 (陸地は 0) */
+  currentNorth: Float32Array;
+  /** 海流温度異常 (°C, 正=暖流, 負=寒流, 沿岸陸地にも影響値が入る) */
+  oceanTempAnomalyC: Float32Array;
   /** プレート一覧 */
   plates: PlateInfo[];
   /** 生成結果の統計情報 */

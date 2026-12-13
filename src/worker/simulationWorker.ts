@@ -60,6 +60,14 @@ workerScope.onmessage = (event: MessageEvent<WorkerGenerateRequest>) => {
       data.boundaryType.buffer,
       data.boundaryStress.buffer,
       data.plateVelocity.buffer,
+      data.temperatureC.buffer,
+      data.tempRangeC.buffer,
+      data.precipitationMm.buffer,
+      data.windEast.buffer,
+      data.windNorth.buffer,
+      data.currentEast.buffer,
+      data.currentNorth.buffer,
+      data.oceanTempAnomalyC.buffer,
     ];
 
     const resultMsg: WorkerResultMessage = {

@@ -9,7 +9,14 @@ import {
   type WorldTectonicsData,
 } from "../simulation";
 
-export type MapLayer = "terrain" | "elevation" | "plates" | "crust";
+export type MapLayer =
+  | "terrain"
+  | "elevation"
+  | "plates"
+  | "crust"
+  | "temperature"
+  | "precipitation"
+  | "currents";
 
 export interface BakedMapGrid {
   width: number;
@@ -19,6 +26,14 @@ export interface BakedMapGrid {
   crustType: Uint8Array;
   boundaryType: Uint8Array;
   boundaryStress: Float32Array;
+  temperatureC: Float32Array;
+  tempRangeC: Float32Array;
+  precipitationMm: Float32Array;
+  windEast: Float32Array;
+  windNorth: Float32Array;
+  currentEast: Float32Array;
+  currentNorth: Float32Array;
+  oceanTempAnomalyC: Float32Array;
 }
 
 export interface PointInspection {
@@ -30,6 +45,11 @@ export interface PointInspection {
   localCrustLabel: string;
   boundaryLabel: string;
   landformLabel: string;
+  temperatureC: number;
+  tempRangeC: number;
+  precipitationMm: number;
+  windLabel: string;
+  currentLabel: string | null;
 }
 
 const TWO_PI = Math.PI * 2;
@@ -50,6 +70,14 @@ export function bakeEquirectangularGrid(
   const crustType = new Uint8Array(total);
   const boundaryType = new Uint8Array(total);
   const boundaryStress = new Float32Array(total);
+  const temperatureC = new Float32Array(total);
+  const tempRangeC = new Float32Array(total);
+  const precipitationMm = new Float32Array(total);
+  const windEast = new Float32Array(total);
+  const windNorth = new Float32Array(total);
+  const currentEast = new Float32Array(total);
+  const currentNorth = new Float32Array(total);
+  const oceanTempAnomalyC = new Float32Array(total);
   const filled = new Uint8Array(total);
 
   const {
@@ -62,6 +90,14 @@ export function bakeEquirectangularGrid(
     crustType: vCrust,
     boundaryType: vBound,
     boundaryStress: vStress,
+    temperatureC: vTemp,
+    tempRangeC: vTempRange,
+    precipitationMm: vPrecip,
+    windEast: vWindE,
+    windNorth: vWindN,
+    currentEast: vCurE,
+    currentNorth: vCurN,
+    oceanTempAnomalyC: vOceanAnom,
   } = world;
 
   const lonToX = (lon: number) => ((lon + Math.PI) / TWO_PI) * width;
@@ -89,12 +125,16 @@ export function bakeEquirectangularGrid(
     if (Math.abs(denom) < 1e-8) return;
     const invDenom = 1 / denom;
 
-    const e0 = vElev[i0];
-    const e1 = vElev[i1];
-    const e2 = vElev[i2];
-    const s0 = vStress[i0];
-    const s1 = vStress[i1];
-    const s2 = vStress[i2];
+    const e0 = vElev[i0], e1 = vElev[i1], e2 = vElev[i2];
+    const s0 = vStress[i0], s1 = vStress[i1], s2 = vStress[i2];
+    const t0 = vTemp[i0], t1 = vTemp[i1], t2 = vTemp[i2];
+    const tr0 = vTempRange[i0], tr1 = vTempRange[i1], tr2 = vTempRange[i2];
+    const p0 = vPrecip[i0], p1 = vPrecip[i1], p2 = vPrecip[i2];
+    const we0 = vWindE[i0], we1 = vWindE[i1], we2 = vWindE[i2];
+    const wn0 = vWindN[i0], wn1 = vWindN[i1], wn2 = vWindN[i2];
+    const ce0 = vCurE[i0], ce1 = vCurE[i1], ce2 = vCurE[i2];
+    const cn0 = vCurN[i0], cn1 = vCurN[i1], cn2 = vCurN[i2];
+    const oa0 = vOceanAnom[i0], oa1 = vOceanAnom[i1], oa2 = vOceanAnom[i2];
 
     for (let py = minY; py <= maxY; py++) {
       const cy = py + 0.5;
@@ -110,6 +150,14 @@ export function bakeEquirectangularGrid(
           filled[idx] = 1;
           elevation[idx] = w0 * e0 + w1 * e1 + w2 * e2;
           boundaryStress[idx] = w0 * s0 + w1 * s1 + w2 * s2;
+          temperatureC[idx] = w0 * t0 + w1 * t1 + w2 * t2;
+          tempRangeC[idx] = w0 * tr0 + w1 * tr1 + w2 * tr2;
+          precipitationMm[idx] = w0 * p0 + w1 * p1 + w2 * p2;
+          windEast[idx] = w0 * we0 + w1 * we1 + w2 * we2;
+          windNorth[idx] = w0 * wn0 + w1 * wn1 + w2 * wn2;
+          currentEast[idx] = w0 * ce0 + w1 * ce1 + w2 * ce2;
+          currentNorth[idx] = w0 * cn0 + w1 * cn1 + w2 * cn2;
+          oceanTempAnomalyC[idx] = w0 * oa0 + w1 * oa1 + w2 * oa2;
 
           // 離散属性（プレートID・地殻・境界）は重心重みが最大の頂点を採用
           const dom = w0 >= w1 && w0 >= w2 ? i0 : w1 >= w2 ? i1 : i2;
@@ -184,6 +232,14 @@ export function bakeEquirectangularGrid(
         crustType[idx] = crustType[srcIdx];
         boundaryType[idx] = boundaryType[srcIdx];
         boundaryStress[idx] = boundaryStress[srcIdx];
+        temperatureC[idx] = temperatureC[srcIdx];
+        tempRangeC[idx] = tempRangeC[srcIdx];
+        precipitationMm[idx] = precipitationMm[srcIdx];
+        windEast[idx] = windEast[srcIdx];
+        windNorth[idx] = windNorth[srcIdx];
+        currentEast[idx] = currentEast[srcIdx];
+        currentNorth[idx] = currentNorth[srcIdx];
+        oceanTempAnomalyC[idx] = oceanTempAnomalyC[srcIdx];
         filled[idx] = 1;
       }
     }
@@ -197,6 +253,14 @@ export function bakeEquirectangularGrid(
     crustType,
     boundaryType,
     boundaryStress,
+    temperatureC,
+    tempRangeC,
+    precipitationMm,
+    windEast,
+    windNorth,
+    currentEast,
+    currentNorth,
+    oceanTempAnomalyC,
   };
 }
 
@@ -210,7 +274,18 @@ export function renderMapToCanvas(
   layer: MapLayer,
   showGraticule: boolean
 ): void {
-  const { width, height, elevation, plateId, crustType, boundaryType } = grid;
+  const {
+    width,
+    height,
+    elevation,
+    plateId,
+    crustType,
+    boundaryType,
+    temperatureC,
+    precipitationMm,
+    oceanTempAnomalyC,
+  } = grid;
+
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
@@ -231,7 +306,6 @@ export function renderMapToCanvas(
       const idx = row + px;
       const h = elevation[idx];
 
-      // 北西光源の簡易陰影起伏 (Hillshade)
       const pxL = (px - 1 + width) % width;
       const pxR = (px + 1) % width;
       const dzdx = (elevation[row + pxR] - elevation[row + pxL]) * 0.5;
@@ -241,11 +315,17 @@ export function renderMapToCanvas(
       const ny = -dzdy * slopeScale;
       const nz = 1;
       const invN = 1 / Math.hypot(nx, ny, nz);
-      // 光源方向: 北西・仰角約 45°
       const light = (-0.56 * nx - 0.56 * ny + 0.61 * nz) * invN;
       const shade = h >= 0
         ? 0.72 + 0.44 * Math.max(0, Math.min(1, light))
         : 0.84 + 0.24 * Math.max(0, Math.min(1, light));
+
+      const isCoast =
+        h >= 0 &&
+        (elevation[row + pxL] < 0 ||
+          elevation[row + pxR] < 0 ||
+          elevation[pyUp + px] < 0 ||
+          elevation[pyDown + px] < 0);
 
       let r = 0;
       let g = 0;
@@ -256,14 +336,6 @@ export function renderMapToCanvas(
         r *= shade;
         g *= shade;
         b *= shade;
-
-        // 海岸線エッジを繊細に強調
-        const isCoast =
-          (h >= 0 &&
-            (elevation[row + pxL] < 0 ||
-              elevation[row + pxR] < 0 ||
-              elevation[pyUp + px] < 0 ||
-              elevation[pyDown + px] < 0));
         if (isCoast) {
           r = r * 0.68 + 18;
           g = g * 0.68 + 26;
@@ -271,7 +343,6 @@ export function renderMapToCanvas(
         }
       } else if (layer === "elevation") {
         [r, g, b] = scientificElevationColor(h);
-        // 1000m 刻みの薄い等高線バンド
         const band = Math.abs(h % 1000);
         if (band < 45) {
           r *= 0.86;
@@ -289,7 +360,6 @@ export function renderMapToCanvas(
         g = base[1] * landBoost * (0.85 + 0.2 * shade);
         b = base[2] * landBoost * (0.85 + 0.2 * shade);
 
-        // プレート境界を種別ごとの色で強調
         const isPlateEdge =
           plateId[row + pxL] !== pid ||
           plateId[row + pxR] !== pid ||
@@ -297,8 +367,7 @@ export function renderMapToCanvas(
           plateId[pyDown + px] !== pid;
 
         if (isPlateEdge) {
-          const bType = boundaryType[idx];
-          [r, g, b] = boundaryOverlayColor(bType);
+          [r, g, b] = boundaryOverlayColor(boundaryType[idx]);
         }
       } else if (layer === "crust") {
         const isCont = crustType[idx] === 1;
@@ -308,17 +377,70 @@ export function renderMapToCanvas(
             g = 176 * shade;
             b = 114 * shade;
           } else {
-            // 沈水した大陸棚
             r = 92 * shade;
             g = 166 * shade;
             b = 186 * shade;
           }
         } else {
-          // 海洋地殻
           const depthT = Math.max(0, Math.min(1, (-h - 2000) / 5500));
           r = (42 - 26 * depthT) * shade;
           g = (72 - 38 * depthT) * shade;
           b = (118 - 44 * depthT) * shade;
+        }
+      } else if (layer === "temperature") {
+        const temp = temperatureC[idx];
+        [r, g, b] = temperatureColor(temp);
+        const mod = h >= 0 ? 0.84 + 0.26 * Math.max(0, Math.min(1, light)) : 0.72;
+        r *= mod;
+        g *= mod;
+        b *= mod;
+        // 0°C 等温線を薄く強調
+        if (Math.abs(temp) < 0.45) {
+          r = r * 0.55 + 115;
+          g = g * 0.55 + 115;
+          b = b * 0.55 + 115;
+        }
+        if (isCoast) {
+          r *= 0.48;
+          g *= 0.48;
+          b *= 0.48;
+        }
+      } else if (layer === "precipitation") {
+        const mm = precipitationMm[idx];
+        if (h >= 0) {
+          [r, g, b] = precipitationLandColor(mm);
+          r *= 0.82 + 0.30 * Math.max(0, Math.min(1, light));
+          g *= 0.82 + 0.30 * Math.max(0, Math.min(1, light));
+          b *= 0.82 + 0.30 * Math.max(0, Math.min(1, light));
+          if (isCoast) {
+            r *= 0.55;
+            g *= 0.55;
+            b *= 0.55;
+          }
+        } else {
+          const t = Math.max(0, Math.min(1, mm / 2600));
+          r = 14 + 14 * t;
+          g = 28 + 34 * t;
+          b = 54 + 54 * t;
+        }
+      } else if (layer === "currents") {
+        if (h >= 0) {
+          // 陸地は風矢印が見やすい落ち着いたダーク地形陰影
+          const elevT = Math.max(0, Math.min(1, h / 5500));
+          r = (48 + 78 * elevT) * shade;
+          g = (56 + 68 * elevT) * shade;
+          b = (64 + 62 * elevT) * shade;
+          if (isCoast) {
+            r = 128;
+            g = 146;
+            b = 168;
+          }
+        } else {
+          // 海洋は暖流(+)を赤橙、寒流(-)を青シアンで可視化
+          [r, g, b] = oceanCurrentAnomalyColor(oceanTempAnomalyC[idx]);
+          r *= 0.88 + 0.16 * shade;
+          g *= 0.88 + 0.16 * shade;
+          b *= 0.88 + 0.16 * shade;
         }
       }
 
@@ -338,6 +460,8 @@ export function renderMapToCanvas(
 
   if (layer === "plates") {
     drawPlateVelocityArrows(ctx, world, width, height);
+  } else if (layer === "currents") {
+    drawWindAndCurrentArrows(ctx, grid, width, height);
   }
 }
 
@@ -359,6 +483,19 @@ export function inspectMapPoint(
   const isCont = grid.crustType[idx] === 1;
   const bType = grid.boundaryType[idx];
 
+  const temperatureC = Math.round(grid.temperatureC[idx] * 10) / 10;
+  const tempRangeC = Math.round(grid.tempRangeC[idx]);
+  const precipitationMm = Math.round(grid.precipitationMm[idx]);
+  const windLabel = formatWindLabel(grid.windEast[idx], grid.windNorth[idx]);
+  const currentLabel =
+    elevationMeters < 0
+      ? formatCurrentLabel(
+          grid.currentEast[idx],
+          grid.currentNorth[idx],
+          grid.oceanTempAnomalyC[idx]
+        )
+      : null;
+
   return {
     latDeg,
     lonDeg,
@@ -368,6 +505,11 @@ export function inspectMapPoint(
     localCrustLabel: isCont ? "大陸地殻" : "海洋地殻",
     boundaryLabel: formatBoundaryLabel(bType),
     landformLabel: classifyLandform(elevationMeters, isCont, bType),
+    temperatureC,
+    tempRangeC,
+    precipitationMm,
+    windLabel,
+    currentLabel,
   };
 }
 
@@ -380,7 +522,6 @@ function drawGraticule(
   ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
   ctx.lineWidth = 1;
 
-  // 経線 (30°刻み)
   for (let lon = -150; lon <= 150; lon += 30) {
     const x = ((lon + 180) / 360) * width;
     ctx.beginPath();
@@ -389,7 +530,6 @@ function drawGraticule(
     ctx.stroke();
   }
 
-  // 緯線 (30°刻み、赤道はやや明確に)
   for (let lat = -60; lat <= 60; lat += 30) {
     const y = ((90 - lat) / 180) * height;
     ctx.strokeStyle = lat === 0 ? "rgba(255, 232, 160, 0.35)" : "rgba(255, 255, 255, 0.16)";
@@ -402,7 +542,6 @@ function drawGraticule(
   ctx.restore();
 }
 
-/** プレートの移動方向を重心位置に矢印で表示 */
 function drawPlateVelocityArrows(
   ctx: CanvasRenderingContext2D,
   world: WorldTectonicsData,
@@ -418,10 +557,8 @@ function drawPlateVelocityArrows(
     const [rx, ry, rz] = plate.center;
     const lat = Math.asin(Math.max(-1, Math.min(1, ry)));
     const lon = Math.atan2(rz, rx);
-    // 極付近は正距円筒図法での矢印投影が大きく歪むためスキップ
     if (Math.abs(lat) > 1.35) continue;
 
-    // 速度ベクトル v = ω × r
     const wx = plate.eulerAxis[0] * plate.angularSpeed;
     const wy = plate.eulerAxis[1] * plate.angularSpeed;
     const wz = plate.eulerAxis[2] * plate.angularSpeed;
@@ -429,15 +566,11 @@ function drawPlateVelocityArrows(
     const vy = wz * rx - wx * rz;
     const vz = wx * ry - wy * rx;
 
-    // 東向き単位ベクトル e_lon, 北向き単位ベクトル e_lat
     const sinLon = Math.sin(lon);
     const cosLon = Math.cos(lon);
     const sinLat = Math.sin(lat);
     const cosLat = Math.cos(lat);
 
-    // x = cos(lat)cos(lon), y = sin(lat), z = cos(lat)sin(lon)
-    // d/dlon = (-sin(lon), 0, cos(lon))
-    // d/dlat = (-sin(lat)cos(lon), cos(lat), -sin(lat)sin(lon))
     const vEast = -sinLon * vx + cosLon * vz;
     const vNorth = -sinLat * cosLon * vx + cosLat * vy - sinLat * sinLon * vz;
     const mag = Math.hypot(vEast, vNorth);
@@ -446,27 +579,8 @@ function drawPlateVelocityArrows(
     const x = ((lon + Math.PI) / TWO_PI) * width;
     const y = ((HALF_PI - lat) / Math.PI) * height;
     const scale = 34;
-    const dx = vEast * scale;
-    const dy = -vNorth * scale;
-    const ex = x + dx;
-    const ey = y + dy;
+    drawArrow(ctx, x, y, vEast * scale, -vNorth * scale, 7);
 
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.lineTo(ex, ey);
-    ctx.stroke();
-
-    // 矢じり
-    const angle = Math.atan2(dy, dx);
-    const head = 7;
-    ctx.beginPath();
-    ctx.moveTo(ex, ey);
-    ctx.lineTo(ex - head * Math.cos(angle - 0.5), ey - head * Math.sin(angle - 0.5));
-    ctx.lineTo(ex - head * Math.cos(angle + 0.5), ey - head * Math.sin(angle + 0.5));
-    ctx.closePath();
-    ctx.fill();
-
-    // プレート番号ラベル
     ctx.font = "600 11px system-ui, sans-serif";
     ctx.fillStyle = "rgba(10, 14, 24, 0.78)";
     ctx.fillText(`P${plate.id + 1}`, x + 5, y - 5);
@@ -475,6 +589,84 @@ function drawPlateVelocityArrows(
   }
 
   ctx.restore();
+}
+
+/** 海洋上に海流ベクトル、陸地上に卓越風ベクトルを等間隔で描画 */
+function drawWindAndCurrentArrows(
+  ctx: CanvasRenderingContext2D,
+  grid: BakedMapGrid,
+  width: number,
+  height: number
+): void {
+  const stepX = 36;
+  const stepY = 30;
+  ctx.save();
+
+  for (let py = Math.floor(stepY * 0.6); py < height - 12; py += stepY) {
+    // 極直近は横方向の矢印が密集するため少し間引く
+    const latNorm = Math.abs((py / height) * 2 - 1);
+    if (latNorm > 0.88) continue;
+
+    for (let px = Math.floor(stepX * 0.5); px < width - 10; px += stepX) {
+      const idx = py * width + px;
+      const isOcean = grid.elevation[idx] < 0;
+
+      if (isOcean) {
+        const ce = grid.currentEast[idx];
+        const cn = grid.currentNorth[idx];
+        const mag = Math.hypot(ce, cn);
+        if (mag < 0.08) continue;
+        const anom = grid.oceanTempAnomalyC[idx];
+        const color =
+          anom > 1.1
+            ? "rgba(255, 162, 112, 0.92)"
+            : anom < -1.1
+              ? "rgba(130, 224, 255, 0.92)"
+              : "rgba(232, 242, 255, 0.78)";
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = 1.6;
+        const len = Math.min(22, 8 + mag * 14);
+        drawArrow(ctx, px, py, (ce / mag) * len, (-cn / mag) * len, 4.5);
+      } else {
+        const we = grid.windEast[idx];
+        const wn = grid.windNorth[idx];
+        const mag = Math.hypot(we, wn);
+        if (mag < 0.12) continue;
+        ctx.strokeStyle = "rgba(255, 242, 178, 0.78)";
+        ctx.fillStyle = "rgba(255, 242, 178, 0.78)";
+        ctx.lineWidth = 1.25;
+        const len = Math.min(18, 7 + mag * 10);
+        drawArrow(ctx, px, py, (we / mag) * len, (-wn / mag) * len, 4);
+      }
+    }
+  }
+
+  ctx.restore();
+}
+
+function drawArrow(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  dx: number,
+  dy: number,
+  headSize: number
+): void {
+  const ex = x + dx;
+  const ey = y + dy;
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(ex, ey);
+  ctx.stroke();
+
+  const angle = Math.atan2(dy, dx);
+  ctx.beginPath();
+  ctx.moveTo(ex, ey);
+  ctx.lineTo(ex - headSize * Math.cos(angle - 0.52), ey - headSize * Math.sin(angle - 0.52));
+  ctx.lineTo(ex - headSize * Math.cos(angle + 0.52), ey - headSize * Math.sin(angle + 0.52));
+  ctx.closePath();
+  ctx.fill();
 }
 
 function terrainHypsometricColor(h: number): [number, number, number] {
@@ -503,23 +695,73 @@ function scientificElevationColor(h: number): [number, number, number] {
   return lerpRgb([212, 92, 52], [250, 244, 252], (h - 4000) / 3800);
 }
 
+function temperatureColor(t: number): [number, number, number] {
+  if (t < -20) return lerpRgb([22, 24, 92], [44, 68, 168], (t + 38) / 18);
+  if (t < -5) return lerpRgb([44, 68, 168], [76, 156, 224], (t + 20) / 15);
+  if (t < 5) return lerpRgb([76, 156, 224], [108, 210, 184], (t + 5) / 10);
+  if (t < 15) return lerpRgb([108, 210, 184], [198, 222, 102], (t - 5) / 10);
+  if (t < 24) return lerpRgb([198, 222, 102], [244, 146, 58], (t - 15) / 9);
+  return lerpRgb([244, 146, 58], [198, 36, 48], (t - 24) / 10);
+}
+
+function precipitationLandColor(mm: number): [number, number, number] {
+  if (mm < 150) return lerpRgb([164, 118, 64], [214, 182, 108], mm / 150);
+  if (mm < 350) return lerpRgb([214, 182, 108], [214, 212, 128], (mm - 150) / 200);
+  if (mm < 800) return lerpRgb([214, 212, 128], [106, 178, 104], (mm - 350) / 450);
+  if (mm < 1600) return lerpRgb([106, 178, 104], [46, 148, 148], (mm - 800) / 800);
+  return lerpRgb([46, 148, 148], [26, 78, 172], (mm - 1600) / 1800);
+}
+
+function oceanCurrentAnomalyColor(anom: number): [number, number, number] {
+  if (anom < 0) {
+    const t = Math.min(1, -anom / 5.5);
+    return lerpRgb([18, 40, 82], [26, 134, 198], t);
+  }
+  const t = Math.min(1, anom / 5.5);
+  return lerpRgb([18, 40, 82], [212, 74, 48], t);
+}
+
 function boundaryOverlayColor(bType: number): [number, number, number] {
   switch (bType) {
     case BOUNDARY_CONVERGENT_COLLISION:
-      return [255, 56, 138]; // 衝突造山帯: マゼンタ
+      return [255, 56, 138];
     case BOUNDARY_CONVERGENT_SUBDUCTION_UPPER:
-      return [255, 138, 42]; // 沈み込み上盤: オレンジ
+      return [255, 138, 42];
     case BOUNDARY_CONVERGENT_TRENCH:
-      return [62, 94, 255]; // 海溝: 青
+      return [62, 94, 255];
     case BOUNDARY_DIVERGENT_RIDGE:
-      return [56, 232, 232]; // 中央海嶺: シアン
+      return [56, 232, 232];
     case BOUNDARY_DIVERGENT_RIFT:
-      return [255, 224, 68]; // 大陸リフト: 黄
+      return [255, 224, 68];
     case BOUNDARY_TRANSFORM:
-      return [226, 232, 242]; // トランスフォーム: 白灰
+      return [226, 232, 242];
     default:
       return [20, 24, 34];
   }
+}
+
+function formatWindLabel(east: number, north: number): string {
+  const speed = Math.hypot(east, north);
+  if (speed < 0.14) return "弱風・無風帯";
+  // 風向は「吹いてくる方向」（気象学の標準表記）
+  const fromEast = -east;
+  const fromNorth = -north;
+  const deg = ((Math.atan2(fromEast, fromNorth) * 180) / Math.PI + 360) % 360;
+  const dirs = ["北", "北東", "東", "南東", "南", "南西", "西", "北西"];
+  const dirLabel = dirs[Math.round(deg / 45) % 8];
+  return `${dirLabel}の風`;
+}
+
+function formatCurrentLabel(east: number, north: number, anom: number): string {
+  const speed = Math.hypot(east, north);
+  const thermal =
+    anom > 1.0 ? `暖流 (+${anom.toFixed(1)}°C)` : anom < -1.0 ? `寒流 (${anom.toFixed(1)}°C)` : "中立海流";
+  if (speed < 0.08) return `${thermal}・弱流`;
+  // 海流は「流れていく方向」（海洋学の標準表記）
+  const deg = ((Math.atan2(east, north) * 180) / Math.PI + 360) % 360;
+  const dirs = ["北", "北東", "東", "南東", "南", "南西", "西", "北西"];
+  const dirLabel = dirs[Math.round(deg / 45) % 8];
+  return `${thermal}・${dirLabel}向き`;
 }
 
 function formatBoundaryLabel(bType: number): string {
