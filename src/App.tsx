@@ -25,6 +25,7 @@ import type {
 
 const MAP_WIDTH = 1200;
 const MAP_HEIGHT = 600;
+const GLOBE_SIZE = 800;
 
 type ViewMode = "2d" | "3d";
 
@@ -496,8 +497,8 @@ export function App() {
           />
           <canvas
             ref={globeCanvasRef}
-            width={MAP_WIDTH}
-            height={MAP_HEIGHT}
+            width={GLOBE_SIZE}
+            height={GLOBE_SIZE}
             className={
               viewMode === "3d"
                 ? isDraggingGlobe
@@ -546,68 +547,6 @@ export function App() {
             </div>
           )}
         </div>
-
-        <footer className="inspector-bar">
-          {inspection ? (
-            <div className="inspector-items">
-              <span>
-                座標:{" "}
-                <strong>
-                  {Math.abs(inspection.latDeg).toFixed(1)}°
-                  {inspection.latDeg >= 0 ? "N" : "S"},{" "}
-                  {Math.abs(inspection.lonDeg).toFixed(1)}°
-                  {inspection.lonDeg >= 0 ? "E" : "W"}
-                </strong>
-              </span>
-              <span>
-                標高:{" "}
-                <strong>
-                  {inspection.elevationMeters >= 0 ? "+" : ""}
-                  {inspection.elevationMeters.toLocaleString()} m
-                </strong>
-              </span>
-              <span>
-                地形: <strong>{inspection.landformLabel}</strong>
-              </span>
-              <span>
-                地殻: <strong>{inspection.localCrustLabel}</strong>
-              </span>
-              <span>
-                プレート:{" "}
-                <strong>
-                  P{inspection.plateId + 1}（{inspection.plateCrustLabel}）
-                </strong>
-              </span>
-              <span>
-                境界: <strong>{inspection.boundaryLabel}</strong>
-              </span>
-              <span>
-                気温:{" "}
-                <strong>
-                  {inspection.temperatureC.toFixed(1)}°C（年較差 {inspection.tempRangeC}°C）
-                </strong>
-              </span>
-              <span>
-                年降水量:{" "}
-                <strong>{inspection.precipitationMm.toLocaleString()} mm</strong>
-              </span>
-              <span>
-                風: <strong>{inspection.windLabel}</strong>
-              </span>
-              {inspection.currentLabel && (
-                <span>
-                  海流: <strong>{inspection.currentLabel}</strong>
-                </span>
-              )}
-            </div>
-          ) : (
-            <span className="inspector-hint">
-              {viewMode === "3d"
-                ? "球体上にカーソルを合わせると地点情報を表示します。ドラッグで極や裏側まで自在に回転できます。"
-                : "地図上にカーソルを合わせると、その地点の緯度・経度・標高・地殻・プレート境界情報を確認できます。"}
-            </span>
-          )}
-        </footer>
 
         <div className="legend-bar">
           {layer === "plates" ? (
@@ -743,6 +682,94 @@ export function App() {
           )}
         </div>
       </main>
+
+      <aside className="inspector-sidebar" aria-label="地点詳細情報">
+        <section className="panel inspector-panel">
+          <h2>地点インスペクタ</h2>
+          {inspection ? (
+            <div className="inspector-sections">
+              <div className="inspector-group">
+                <h3>地形・地殻</h3>
+                <dl className="inspector-list">
+                  <div>
+                    <dt>座標</dt>
+                    <dd>
+                      {Math.abs(inspection.latDeg).toFixed(1)}°
+                      {inspection.latDeg >= 0 ? "N" : "S"},{" "}
+                      {Math.abs(inspection.lonDeg).toFixed(1)}°
+                      {inspection.lonDeg >= 0 ? "E" : "W"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>標高</dt>
+                    <dd>
+                      {inspection.elevationMeters >= 0 ? "+" : ""}
+                      {inspection.elevationMeters.toLocaleString()} m
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>地形区分</dt>
+                    <dd>{inspection.landformLabel}</dd>
+                  </div>
+                  <div>
+                    <dt>地殻種別</dt>
+                    <dd>{inspection.localCrustLabel}</dd>
+                  </div>
+                  <div>
+                    <dt>所属プレート</dt>
+                    <dd>
+                      P{inspection.plateId + 1}（{inspection.plateCrustLabel}）
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>プレート境界</dt>
+                    <dd>{inspection.boundaryLabel}</dd>
+                  </div>
+                </dl>
+              </div>
+
+              <div className="inspector-group">
+                <h3>気候・大気・海流</h3>
+                <dl className="inspector-list">
+                  <div>
+                    <dt>年平均気温</dt>
+                    <dd>{inspection.temperatureC.toFixed(1)}°C</dd>
+                  </div>
+                  <div>
+                    <dt>季節較差</dt>
+                    <dd>{inspection.tempRangeC}°C</dd>
+                  </div>
+                  <div>
+                    <dt>年降水量</dt>
+                    <dd>{inspection.precipitationMm.toLocaleString()} mm</dd>
+                  </div>
+                  <div>
+                    <dt>卓越風</dt>
+                    <dd>{inspection.windLabel}</dd>
+                  </div>
+                  <div>
+                    <dt>表層海流</dt>
+                    <dd>{inspection.currentLabel ?? "—（陸上）"}</dd>
+                  </div>
+                </dl>
+              </div>
+            </div>
+          ) : (
+            <div className="inspector-empty">
+              <p>
+                {viewMode === "3d"
+                  ? "球体上にカーソルを合わせると、その地点の地形・地殻・気候の詳細情報を表示します。"
+                  : "地図上にカーソルを合わせると、その地点の地形・地殻・気候の詳細情報を表示します。"}
+              </p>
+              <p className="inspector-subhint">
+                {viewMode === "3d"
+                  ? "ドラッグで極や裏側まで自在に回転でき、ホイールで拡大縮小できます。"
+                  : "左パネルから「球体 (3D)」に切り替えると、極や裏側を歪みなく確認できます。"}
+              </p>
+            </div>
+          )}
+        </section>
+      </aside>
     </div>
   );
 }
