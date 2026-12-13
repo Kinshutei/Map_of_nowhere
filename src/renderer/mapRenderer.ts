@@ -310,7 +310,7 @@ export function renderMapToCanvas(
       const pxR = (px + 1) % width;
       const dzdx = (elevation[row + pxR] - elevation[row + pxL]) * 0.5;
       const dzdy = (elevation[pyDown + px] - elevation[pyUp + px]) * 0.5;
-      const slopeScale = h >= 0 ? 1 / 420 : 1 / 900;
+      const slopeScale = h >= 0 ? 1 / 420 : 1 / 2800;
       const nx = -dzdx * slopeScale;
       const ny = -dzdy * slopeScale;
       const nz = 1;
@@ -318,7 +318,7 @@ export function renderMapToCanvas(
       const light = (-0.56 * nx - 0.56 * ny + 0.61 * nz) * invN;
       const shade = h >= 0
         ? 0.72 + 0.44 * Math.max(0, Math.min(1, light))
-        : 0.84 + 0.24 * Math.max(0, Math.min(1, light));
+        : 0.93 + 0.11 * Math.max(0, Math.min(1, light));
 
       const isCoast =
         h >= 0 &&

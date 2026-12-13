@@ -315,7 +315,7 @@ export function generateTectonics(
       let bType = BOUNDARY_TRANSFORM;
       let strength = Math.abs(conv);
 
-      if (conv > 0.12) {
+      if (conv > 0.24) {
         if (ci === 1 && cj === 1) {
           bType = BOUNDARY_CONVERGENT_COLLISION;
         } else if (ci === 1 && cj === 0) {
@@ -330,15 +330,15 @@ export function generateTectonics(
             ? BOUNDARY_CONVERGENT_TRENCH
             : BOUNDARY_CONVERGENT_SUBDUCTION_UPPER;
         }
-      } else if (conv < -0.12) {
+      } else if (conv < -0.22) {
         if (ci === 1 && cj === 1) {
           bType = BOUNDARY_DIVERGENT_RIFT;
         } else {
           bType = BOUNDARY_DIVERGENT_RIDGE;
         }
-      } else if (shear > 0.1) {
+      } else if (shear > 0.14) {
         bType = BOUNDARY_TRANSFORM;
-        strength = shear * 0.4;
+        strength = shear * 0.35;
       } else {
         bType = BOUNDARY_TRANSFORM;
         strength = 0.05;
@@ -354,7 +354,10 @@ export function generateTectonics(
     if (bestType !== BOUNDARY_NONE) {
       boundaryType[i] = bestType;
       boundaryStress[i] = bestStress;
-      const mag = Math.min(1.8, Math.abs(bestStress));
+      // しきい値超過分だけを滑らかにスケーリングし、弱い斜め収束では過剰隆起させない
+      const absStress = Math.abs(bestStress);
+      const excessConv = Math.max(0, (absStress - 0.22) / 0.85);
+      const mag = Math.min(1.35, Math.pow(excessConv, 1.15));
       switch (bestType) {
         case BOUNDARY_CONVERGENT_COLLISION:
           collisionSeeds.push(i);
@@ -370,7 +373,7 @@ export function generateTectonics(
           break;
         case BOUNDARY_DIVERGENT_RIDGE:
           ridgeSeeds.push(i);
-          ridgeStrength.push(mag);
+          ridgeStrength.push(Math.min(1.2, Math.max(0.25, absStress)));
           break;
         case BOUNDARY_DIVERGENT_RIFT:
           riftSeeds.push(i);
@@ -385,38 +388,49 @@ export function generateTectonics(
   const coastSignedKm = computeSignedCrustDistanceKm(mesh, crustType, edgeKm);
   const collisionField = computeFeatureDistanceField(
     mesh,
+    plateIds,
     collisionSeeds,
     collisionSeedStrength,
     edgeKm,
-    1300
+    1200,
+    false
   );
+  // 沈み込み上盤と海溝はそれぞれ所属プレート側のみへ伝播させ、境界反対側への漏れを防止
   const subductionField = computeFeatureDistanceField(
     mesh,
+    plateIds,
     subductionUpperSeeds,
     subductionUpperStrength,
     edgeKm,
-    950
+    850,
+    true
   );
   const trenchField = computeFeatureDistanceField(
     mesh,
+    plateIds,
     trenchSeeds,
     trenchStrength,
     edgeKm,
-    420
+    360,
+    true
   );
   const ridgeField = computeFeatureDistanceField(
     mesh,
+    plateIds,
     ridgeSeeds,
     ridgeStrength,
     edgeKm,
-    2400
+    2400,
+    false
   );
   const riftField = computeFeatureDistanceField(
     mesh,
+    plateIds,
     riftSeeds,
     riftStrength,
     edgeKm,
-    650
+    600,
+    false
   );
 
   // 7. ホットスポット火山列（ハワイ型）を海洋地殻上に生成
@@ -445,76 +459,106 @@ export function generateTectonics(
     // 8-1. アイソスタシー基準高度（地球の二峰性高度分布：大陸棚→大陸斜面→深海平原）
     const dCoast = coastSignedKm[i];
     let h: number;
+    let deepOceanMask = 0;
     if (dCoast >= 0) {
       // 大陸地殻内: 海岸付近は低平な沿岸平野〜大陸棚、内陸で +250〜+650m の安定クラトン台地
       const inlandFactor = 1 - Math.exp(-dCoast / 320);
       h = -110 + 520 * inlandFactor + broadFbm * 260 + fineFbm * 110;
       // 古期造山帯（ウラル・アパラチア型：大陸内陸の穏やかな山並み）
-      const ancientMask = Math.max(0, ridgedAncient - 0.52) / 0.48;
-      h += ancientMask * ancientMask * 1450 * inlandFactor;
+      const ancientMask = Math.max(0, ridgedAncient - 0.48) / 0.52;
+      h += ancientMask * ancientMask * 1850 * inlandFactor;
     } else {
       // 海洋地殻: 大陸棚 (-110m -> -220m) から急峻な大陸斜面を経て深海平原 (-4400m) へ
       const distOut = -dCoast;
       const slopeT = 1 / (1 + Math.exp(-(distOut - 190) / 55));
+      deepOceanMask = slopeT;
       h = -110 - 4250 * slopeT + broadFbm * 340 + fineFbm * 140;
     }
 
+    // 境界沿いに一様な壁ができないよう、山塊と鞍部の濃淡を与える変調マスク
+    const segmentMask = Math.max(
+      0.22,
+      Math.min(1.25, 0.72 + 0.55 * detailNoise.fbm(wx * 3.1 + 17.3, wy * 3.1, wz * 3.1, 3))
+    );
+
     // 8-2. 大陸×大陸 衝突造山帯（ヒマラヤ・チベット高原型）
     const dColl = collisionField.distKm[i];
-    if (dColl < 1250 && crustType[i] === 1) {
+    if (dColl < 1200 && crustType[i] === 1) {
       const s = collisionField.stress[i];
-      const plateau = Math.exp(-Math.pow(dColl / 560, 1.7));
-      const peakBand = Math.exp(-Math.pow((dColl - 120) / 260, 2));
-      h += intensity * s * (2300 * plateau + (2400 + 3400 * ridgedMajor) * peakBand);
-    }
-
-    // 8-3. 沈み込み上盤（アンデス型弧状山脈 / マリアナ・日本型島弧）
-    const dSub = subductionField.distKm[i];
-    if (dSub < 900) {
-      const s = subductionField.stress[i];
-      if (crustType[i] === 1) {
-        // 大陸縁辺のアンデス型山脈（海溝からやや内陸にピーク）
-        const cordillera = Math.exp(-Math.pow((dSub - 180) / 220, 2));
-        const backArc = Math.exp(-Math.pow(dSub / 540, 2));
-        h += intensity * s * ((1800 + 3200 * ridgedMajor) * cordillera + 750 * backArc);
-      } else {
-        // 海洋×海洋の火山島弧（弧状に連なる海山・火山島）
-        const arcBand = Math.exp(-Math.pow((dSub - 150) / 130, 2));
-        const islandNoise = Math.max(0, ridgedMajor * 0.75 + fineFbm * 0.35);
-        h += intensity * s * (2600 + 3800 * islandNoise) * arcBand;
+      if (s > 0.05) {
+        const plateau = Math.exp(-Math.pow(dColl / 540, 1.7));
+        const peakBand = Math.exp(-Math.pow((dColl - 130) / 250, 2));
+        h +=
+          intensity *
+          s *
+          (2300 * plateau + (1900 + 4200 * ridgedMajor) * peakBand * segmentMask);
       }
     }
 
-    // 8-4. 沈み込み海溝（深く狭い海溝）
-    const dTrench = trenchField.distKm[i];
-    if (dTrench < 380 && crustType[i] === 0) {
-      const s = trenchField.stress[i];
-      const trenchProfile = Math.exp(-Math.pow(dTrench / 115, 1.6));
-      h -= intensity * Math.min(1.5, s) * 4100 * trenchProfile;
+    // 8-3. 沈み込み上盤（アンデス型弧状山脈 / マリアナ・アリューシャン型点在火山島弧）
+    const dSub = subductionField.distKm[i];
+    if (dSub < 820) {
+      const s = subductionField.stress[i];
+      if (s > 0.05) {
+        if (crustType[i] === 1) {
+          // 大陸縁辺のアンデス型山脈（海溝からやや内陸にピーク、セグメント変調あり）
+          const cordillera = Math.exp(-Math.pow((dSub - 190) / 220, 2));
+          const backArc = Math.exp(-Math.pow(dSub / 520, 2));
+          h +=
+            intensity *
+            s *
+            ((1550 + 3600 * ridgedMajor) * cordillera * segmentMask + 650 * backArc);
+        } else if (deepOceanMask > 0.25) {
+          // 海洋×海洋の島弧: 深海の緩やかな弧（海面下 -2,200m 上限）+ 局所的に点在する小火山島のみ
+          const arcBand = Math.exp(-Math.pow((dSub - 160) / 105, 2));
+          const deepArcTarget = Math.min(-2200, h + intensity * s * 1300 * arcBand * deepOceanMask);
+          h = Math.max(h, deepArcTarget);
+          const volcanoPeak = mountainNoise.ridged(x * 13.0 + 4.1, y * 13.0, z * 13.0, 3);
+          const islandSpike = Math.pow(Math.max(0, (volcanoPeak - 0.68) / 0.32), 2.4);
+          h += intensity * s * 3600 * islandSpike * arcBand * deepOceanMask;
+        }
+      }
     }
 
-    // 8-5. 中央海嶺（プレート冷却則に従う海底山脈）
+    // 8-4. 沈み込み海溝（下盤の海洋側のみに形成される深い海溝）
+    const dTrench = trenchField.distKm[i];
+    if (dTrench < 340 && crustType[i] === 0) {
+      const s = trenchField.stress[i];
+      if (s > 0.05) {
+        const trenchProfile = Math.exp(-Math.pow(dTrench / 110, 1.6));
+        h -= intensity * Math.min(1.3, s) * 3800 * trenchProfile;
+      }
+    }
+
+    // 8-5. 中央海嶺（プレート冷却則に従う幅広くなだらかな深海の高まり・海面下 -2,400m 上限）
     const dRidge = ridgeField.distKm[i];
-    if (dRidge < 2300 && crustType[i] === 0) {
-      const coolingCurve = 1 / (1 + Math.sqrt(dRidge / 260));
-      const ridgeCrest = Math.exp(-Math.pow(dRidge / 150, 2)) * (0.45 + 0.55 * ridgedMajor);
-      // 中央リフト谷をわずかに刻む
-      const axialValley = Math.exp(-Math.pow(dRidge / 45, 2)) * 380;
-      h += 1750 * coolingCurve + 680 * ridgeCrest - axialValley;
+    if (dRidge < 2300 && crustType[i] === 0 && deepOceanMask > 0.15) {
+      const coolingCurve = 1 / (1 + Math.sqrt(dRidge / 520));
+      const gentleCrest = Math.exp(-Math.pow(dRidge / 260, 2)) * (0.35 + 0.65 * ridgedMajor);
+      const ridgeLift = (1350 * coolingCurve + 220 * gentleCrest) * deepOceanMask;
+      const ridgeTarget = Math.min(-2400, h + ridgeLift);
+      h = Math.max(h, ridgeTarget);
     }
 
     // 8-6. 大陸リフト帯（東アフリカ大地溝帯・紅海型）
     const dRift = riftField.distKm[i];
-    if (dRift < 600 && crustType[i] === 1) {
+    if (dRift < 580 && crustType[i] === 1) {
       const s = riftField.stress[i];
-      const trough = Math.exp(-Math.pow(dRift / 110, 2));
-      const shoulder = Math.exp(-Math.pow((dRift - 230) / 110, 2));
-      h += intensity * s * (-1650 * trough + (650 + 450 * ridgedMajor) * shoulder);
+      if (s > 0.05) {
+        const trough = Math.exp(-Math.pow(dRift / 110, 2));
+        const shoulder = Math.exp(-Math.pow((dRift - 240) / 120, 2));
+        h += intensity * s * (-1550 * trough + (480 + 380 * ridgedMajor) * shoulder * segmentMask);
+      }
     }
 
     // 8-7. ホットスポット火山列
     if (hotspotBoost[i] > 0) {
       h += hotspotBoost[i] * (0.75 + 0.35 * ridgedMajor);
+    }
+
+    // 8-8. 高山のソフト上限（+8,850m へ一律に張り付かず自然な最高峰レンジへ漸近させる）
+    if (h > 4200) {
+      h = 4200 + 4450 * Math.tanh((h - 4200) / 4800);
     }
 
     elevation[i] = h;
@@ -816,10 +860,12 @@ function computeSignedCrustDistanceKm(
 /** 特定の境界シード群からの球面距離 (km) と伝播応力を計算 */
 function computeFeatureDistanceField(
   mesh: SphericalMesh,
+  plateIds: Uint8Array,
   seeds: number[],
   seedStrength: number[],
   edgeKm: number,
-  maxDistanceKm: number
+  maxDistanceKm: number,
+  stayWithinPlate: boolean
 ): { distKm: Float32Array; stress: Float32Array } {
   const n = mesh.vertexCount;
   const distKm = new Float32Array(n);
@@ -856,10 +902,12 @@ function computeFeatureDistanceField(
     if (step >= maxSteps) continue;
     const nextStep = step + 1;
     const nextKm = nextStep * edgeKm;
+    const uPlate = plateIds[u];
     const start = neighborOffsets[u];
     const end = neighborOffsets[u + 1];
     for (let e = start; e < end; e++) {
       const v = neighbors[e];
+      if (stayWithinPlate && plateIds[v] !== uPlate) continue;
       if (visitedStep[v] === -1) {
         visitedStep[v] = nextStep;
         distKm[v] = nextKm;
