@@ -1,12 +1,17 @@
 import {
   BIOME_OCEAN,
+  generateCulturePlaceName,
+  REALM_NONE,
   WATER_BODY_FRESHWATER_LAKE,
   WATER_BODY_NONE,
   WATER_BODY_SALT_LAKE,
+  type CultureId,
   type PlateInfo,
+  type RealmInfo,
   type WorldTectonicsData,
 } from "../simulation";
 import { SimplexNoise3D } from "../simulation/noise";
+import { SeededRng } from "../simulation/rng";
 import {
   atlasLandColor,
   atlasOceanColor,
@@ -39,6 +44,7 @@ export interface RegionalBaseContext {
   seed: string;
   baseGrid: BakedMapGrid;
   plates: PlateInfo[];
+  realms: RealmInfo[];
   riverSegments: Float32Array;
   coastNoise: SimplexNoise3D;
   ridgeNoise: SimplexNoise3D;
@@ -60,6 +66,8 @@ export interface RegionalRenderResult {
   layer: MapLayer;
   showHydrology: boolean;
   showGraticule: boolean;
+  showBorders: boolean;
+  showHumanGeo: boolean;
   rgba: Uint8ClampedArray;
   /** ホバー地点インスペクタと完全に一致させるための詳細標高バッファ */
   elevation: Float32Array;
@@ -80,6 +88,7 @@ export function createRegionalBaseContext(
     seed,
     baseGrid: smoothBaseGrid,
     plates: world.plates,
+    realms: world.realms,
     riverSegments: new Float32Array(world.riverSegments),
     coastNoise: new SimplexNoise3D(`${seed}:lod-coast`),
     ridgeNoise: new SimplexNoise3D(`${seed}:lod-ridge`),
@@ -849,7 +858,9 @@ export function renderRegionalViewport(
   height: number,
   layer: MapLayer,
   showHydrology: boolean,
-  showGraticule: boolean
+  showGraticule: boolean,
+  showBorders = true,
+  showHumanGeo = true
 ): RegionalRenderResult {
   const t0 = performance.now();
   const viewWidthKm = computeMercatorViewWidthKm(viewport);
@@ -862,6 +873,7 @@ export function renderRegionalViewport(
     viewWidthKm < 2600 &&
     (layer === "hydrology" ||
       ((layer === "atlas" ||
+        layer === "political" ||
         layer === "satellite" ||
         layer === "terrain" ||
         layer === "biome") &&
@@ -879,6 +891,8 @@ export function renderRegionalViewport(
   const elevation = new Float32Array(total);
   const waterBodyType = new Uint8Array(total);
   const lakeCov = new Float32Array(total);
+  const pixelRealmId = new Uint8Array(total);
+  pixelRealmId.fill(REALM_NONE);
   const rgba = new Uint8ClampedArray(total * 4);
 
   // 各列の経度・sin/cos を事前計算
@@ -959,6 +973,34 @@ export function renderRegionalViewport(
       }
 
       elevation[idx] = h;
+      if (h >= 0) {
+        // ベース格子の矩形階段を消すため球面3Dドメインワープで滑らかな自然国境線としてサンプリング
+        const bwx = fx + 1.35 * ctx.warpNoise.noise3D(sx * 22 + 1.7, sy * 22, sz * 22);
+        const bwy = fy + 1.35 * ctx.warpNoise.noise3D(sx * 22, sy * 22 + 6.3, sz * 22);
+        const rnx = ((Math.round(bwx) % bw) + bw) % bw;
+        const rny = Math.max(0, Math.min(bh - 1, Math.round(bwy)));
+        let rid = baseGrid.realmId[rny * bw + rnx];
+        if (rid === REALM_NONE) {
+          // 沿岸の微細陸地でも近傍セルの国家帰属を拾って海際で無主地化しないようにする
+          const nxL = (rnx - 1 + bw) % bw;
+          const nxR = (rnx + 1) % bw;
+          const nyU = Math.max(0, rny - 1) * bw;
+          const nyD = Math.min(bh - 1, rny + 1) * bw;
+          const cands = [
+            baseGrid.realmId[rny * bw + nxL],
+            baseGrid.realmId[rny * bw + nxR],
+            baseGrid.realmId[nyU + rnx],
+            baseGrid.realmId[nyD + rnx],
+          ];
+          for (let c = 0; c < 4; c++) {
+            if (cands[c] !== REALM_NONE) {
+              rid = cands[c];
+              break;
+            }
+          }
+        }
+        pixelRealmId[idx] = rid;
+      }
     }
   }
 
@@ -1013,11 +1055,63 @@ export function renderRegionalViewport(
       const oceanAnom = sampleBilinearScalar(baseGrid.oceanTempAnomalyC, bw, bh, fx, fy);
       const rFlux = sampleBilinearScalar(baseGrid.riverFluxM3s, bw, bh, fx, fy);
 
+      const rid = pixelRealmId[idx];
+      const checkBorder = (showBorders || layer === "political") && h >= 0 && rid !== REALM_NONE;
+      let isRealmBorder = false;
+      if (checkBorder) {
+        const rL = pixelRealmId[row + pxL];
+        const rR = pixelRealmId[row + pxR];
+        const rU = pixelRealmId[rowUp + px];
+        const rD = pixelRealmId[rowDown + px];
+        isRealmBorder =
+          (elevation[row + pxL] >= 0 && rL !== rid) ||
+          (elevation[row + pxR] >= 0 && rR !== rid) ||
+          (elevation[rowUp + px] >= 0 && rU !== rid) ||
+          (elevation[rowDown + px] >= 0 && rD !== rid);
+      }
+
       let r = 0;
       let g = 0;
       let b = 0;
 
-      if (layer === "atlas") {
+      if (layer === "political") {
+        const [sr, sg, sb] = atlasOceanColor(Math.min(-1, h));
+        const seaMod = 0.97 + 0.05 * light;
+        const oR = sr * seaMod;
+        const oG = sg * seaMod;
+        const oB = sb * seaMod;
+
+        const realm = rid !== REALM_NONE ? ctx.realms[rid] : undefined;
+        const baseCol: [number, number, number] = realm ? realm.color : [224, 226, 220];
+        const reliefMod = 0.84 + 0.22 * light;
+        let lR = baseCol[0] * reliefMod;
+        let lG = baseCol[1] * reliefMod;
+        let lB = baseCol[2] * reliefMod;
+
+        const lc = showHydrology ? lakeCov[idx] : 0;
+        if (lc > 0) {
+          lR = lR + (146 - lR) * lc;
+          lG = lG + (206 - lG) * lc;
+          lB = lB + (238 - lB) * lc;
+        }
+
+        if (isRealmBorder) {
+          lR = lR * 0.36 + 76 * 0.64;
+          lG = lG * 0.36 + 44 * 0.64;
+          lB = lB * 0.36 + 56 * 0.64;
+        }
+
+        r = oR + (lR - oR) * landCov;
+        g = oG + (lG - oG) * landCov;
+        b = oB + (lB - oB) * landCov;
+
+        if (coastEdge > 0.04) {
+          const a = coastEdge * 0.56;
+          r = r * (1 - a) + 84 * a;
+          g = g * (1 - a) + 144 * a;
+          b = b * (1 - a) + 186 * a;
+        }
+      } else if (layer === "atlas") {
         const [sr, sg, sb] = atlasOceanColor(Math.min(-1, h));
         const seaMod = 0.97 + 0.05 * light;
         const oR = sr * seaMod;
@@ -1060,6 +1154,13 @@ export function renderRegionalViewport(
           lR = lR + (lkR - lR) * lc;
           lG = lG + (lkG - lG) * lc;
           lB = lB + (lkB - lB) * lc;
+        }
+
+        // 繊細な国境ライン（地図アプリ上で自然地形を邪魔しない上品な深紅グレー）
+        if (isRealmBorder) {
+          lR = lR * 0.42 + 136 * 0.58;
+          lG = lG * 0.42 + 68 * 0.58;
+          lB = lB * 0.42 + 84 * 0.58;
         }
 
         r = oR + (lR - oR) * landCov;
@@ -1106,6 +1207,12 @@ export function renderRegionalViewport(
           lR = lR + (lkR - lR) * lc;
           lG = lG + (lkG - lG) * lc;
           lB = lB + (lkB - lB) * lc;
+        }
+
+        if (isRealmBorder) {
+          lR = lR * 0.45 + 236 * 0.55;
+          lG = lG * 0.45 + 198 * 0.55;
+          lB = lB * 0.45 + 132 * 0.55;
         }
 
         r = oR + (lR - oR) * landCov;
@@ -1244,6 +1351,7 @@ export function renderRegionalViewport(
   const shouldDrawRivers =
     layer === "hydrology" ||
     ((layer === "atlas" ||
+      layer === "political" ||
       layer === "satellite" ||
       layer === "terrain" ||
       layer === "biome") &&
@@ -1263,6 +1371,8 @@ export function renderRegionalViewport(
     layer,
     showHydrology,
     showGraticule,
+    showBorders,
+    showHumanGeo,
     rgba,
     elevation,
     waterBodyType,
@@ -1274,7 +1384,7 @@ export function renderRegionalViewport(
 
 /**
  * Worker から返された RegionalRenderResult をキャンバスへ合成描画する
- * （ピクセル転写 + 滑らかな河川ベクター + 適応グリッド + 縮尺バー）。
+ * （ピクセル転写 + 滑らかな河川ベクター + ナポレオン時代人文オーバーレイ + 適応グリッド + 縮尺バー）。
  */
 export function compositeRegionalCanvas(
   canvas: HTMLCanvasElement,
@@ -1282,7 +1392,7 @@ export function compositeRegionalCanvas(
   world: WorldTectonicsData,
   grid: BakedMapGrid
 ): void {
-  const { width, height, viewport, viewWidthKm, layer, showGraticule } = result;
+  const { width, height, viewport, viewWidthKm, layer, showGraticule, showHumanGeo } = result;
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
@@ -1295,26 +1405,35 @@ export function compositeRegionalCanvas(
   ctx.putImageData(img, 0, 0);
 
   const scaleFactor = width / 1000;
+  const isLightTheme = layer === "atlas" || layer === "political";
 
-  // 1. 滑らか河川ベクター描画（流量に応じた連続テーパリング + 地図アプリ風の繊細な輪郭）
+  // 1. 滑らか河川ベクター描画
   if (result.riverPolylines.length > 0) {
     drawRegionalRivers(ctx, result, scaleFactor);
   }
 
   // 2. ズーム適応型 緯線・経線グリッド
   if (showGraticule) {
-    drawAdaptiveMercatorGraticule(ctx, viewport, width, height, layer === "atlas", scaleFactor);
+    drawAdaptiveMercatorGraticule(ctx, viewport, width, height, isLightTheme, scaleFactor);
   }
 
-  // 3. プレート運動矢印 / 風・海流矢印
+  // 3. ナポレオン戦争時代の人文オーバーレイ（帝国街道・地方街道・帆船航路・都市・局所集落・カタカナ地名）
+  if (
+    showHumanGeo &&
+    (layer === "atlas" || layer === "political" || layer === "satellite" || layer === "terrain")
+  ) {
+    drawRegionalHumanOverlay(ctx, result, world, grid, isLightTheme, scaleFactor);
+  }
+
+  // 4. プレート運動矢印 / 風・海流矢印
   if (layer === "plates") {
     drawMercatorPlateArrows(ctx, world, viewport, width, height, scaleFactor);
   } else if (layer === "currents") {
     drawMercatorCurrentArrows(ctx, grid, viewport, width, height, scaleFactor);
   }
 
-  // 4. 地図左下の縮尺スケールバー（Google マップ風）
-  drawScaleBar(ctx, viewWidthKm, width, height, layer === "atlas", scaleFactor);
+  // 5. 地図左下の縮尺スケールバー
+  drawScaleBar(ctx, viewWidthKm, width, height, isLightTheme, scaleFactor);
 }
 
 function drawRegionalRivers(
@@ -1323,7 +1442,7 @@ function drawRegionalRivers(
   scaleFactor: number
 ): void {
   const { width, height, layer, riverPolylines, usedLocalHydrology } = result;
-  const isAtlas = layer === "atlas";
+  const isAtlas = layer === "atlas" || layer === "political";
   const isHydro = layer === "hydrology";
 
   ctx.save();
@@ -1458,6 +1577,534 @@ function drawAdaptiveMercatorGraticule(
         : `${Math.abs(latDeg).toFixed(stepDeg < 1 ? 1 : 0)}°${latDeg >= 0 ? "N" : "S"}`;
     ctx.fillStyle = labelCol;
     ctx.fillText(label, 6 * scaleFactor, y - 4 * scaleFactor);
+  }
+
+  ctx.restore();
+}
+
+interface LabelRect {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+interface LocalVillage {
+  nx: number;
+  ny: number;
+  name: string;
+  isPort: boolean;
+}
+
+/** 2D ポリラインの Chaikin 1 パス平滑化（街道・航路を自然な曲線にする） */
+function smooth2DPath(coords: number[]): number[] {
+  const count = coords.length / 2;
+  if (count <= 2) return coords;
+  const out: number[] = [coords[0], coords[1]];
+  for (let i = 0; i < count - 1; i++) {
+    const x0 = coords[i * 2];
+    const y0 = coords[i * 2 + 1];
+    const x1 = coords[(i + 1) * 2];
+    const y1 = coords[(i + 1) * 2 + 1];
+    out.push(x0 * 0.75 + x1 * 0.25, y0 * 0.75 + y1 * 0.25);
+    out.push(x0 * 0.25 + x1 * 0.75, y0 * 0.25 + y1 * 0.75);
+  }
+  out.push(coords[(count - 1) * 2], coords[(count - 1) * 2 + 1]);
+  return out;
+}
+
+/**
+ * 広域・都道府県スケール（幅 < 650 km）で決定論的に小規模な宿場・村落・漁村をオンデマンド生成する。
+ * 空間セル座標で固定シード化するため、パンしても集落の位置・名前が一切ブレない。
+ */
+function generateLocalVillagesForViewport(
+  result: RegionalRenderResult,
+  world: WorldTectonicsData,
+  grid: BakedMapGrid
+): LocalVillage[] {
+  const { width, height, viewport, viewWidthKm, elevation, waterBodyType } = result;
+  if (viewWidthKm > 650) return [];
+
+  // ズーム段階に応じた量子化セル分割数（幅 150 km なら 1 セル約 25 km）
+  const cellDiv = viewWidthKm < 190 ? 1536 : 512;
+  const span = 1 / viewport.zoom;
+  const minMx = viewport.centerX - span * 0.5;
+  const minMy = viewport.centerY - span * 0.5;
+
+  const gxMin = Math.floor(minMx * cellDiv);
+  const gxMax = Math.floor((minMx + span) * cellDiv);
+  const gyMin = Math.max(0, Math.floor(minMy * cellDiv));
+  const gyMax = Math.min(cellDiv - 1, Math.floor((minMy + span) * cellDiv));
+
+  const villages: LocalVillage[] = [];
+  const used = new Set<string>();
+
+  for (let cy = gyMin; cy <= gyMax; cy++) {
+    for (let cx = gxMin; cx <= gxMax; cx++) {
+      const wrappedCx = ((cx % cellDiv) + cellDiv) % cellDiv;
+      const cellRng = new SeededRng(`${world.params.seed}:v:${cellDiv}:${wrappedCx}:${cy}`);
+      // セル内で決定論的に配置座標を決定
+      const mx = (cx + 0.18 + cellRng.next() * 0.64) / cellDiv;
+      const my = (cy + 0.18 + cellRng.next() * 0.64) / cellDiv;
+      const nx = (mx - minMx) / span;
+      const ny = (my - minMy) / span;
+      if (nx < 0.03 || nx > 0.97 || ny < 0.03 || ny > 0.97) continue;
+
+      const px = Math.max(2, Math.min(width - 3, Math.floor(nx * width)));
+      const py = Math.max(2, Math.min(height - 3, Math.floor(ny * height)));
+      const idx = py * width + px;
+      const h = elevation[idx];
+      if (h < 3 || h > 950 || waterBodyType[idx] !== WATER_BODY_NONE) continue;
+
+      // 急峻な崖は除外し、平野・緩斜面・湾奥にのみ集落を置く
+      const slope =
+        Math.hypot(
+          elevation[idx + 2] - elevation[idx - 2],
+          elevation[(py + 2) * width + px] - elevation[(py - 2) * width + px]
+        ) * 0.25;
+      if (slope > 95) continue;
+
+      // 海岸近く（半径 12px 以内に海）なら漁村・小港湾ボーナス
+      let nearSea = false;
+      const rCheck = Math.max(6, Math.round(width * 0.012));
+      for (let d = 0; d < 8; d++) {
+        const sx = Math.max(0, Math.min(width - 1, px + DX8[d] * rCheck));
+        const sy = Math.max(0, Math.min(height - 1, py + DY8[d] * rCheck));
+        if (elevation[sy * width + sx] < 0) {
+          nearSea = true;
+          break;
+        }
+      }
+
+      const { lon, lat } = mercatorNormToLonLat(wrapUnit(mx), my);
+      const bx = Math.max(0, Math.min(grid.width - 1, Math.floor(((lon + Math.PI) / TWO_PI) * grid.width)));
+      const by = Math.max(0, Math.min(grid.height - 1, Math.floor(((HALF_PI - lat) / Math.PI) * grid.height)));
+      const bIdx = by * grid.width + bx;
+      const rid = grid.realmId[bIdx];
+      // 寒冷極地や極乾燥無主地には乱立させない
+      if (rid === REALM_NONE && grid.precipitationMm[bIdx] < 240) continue;
+      if (grid.temperatureC[bIdx] < -3) continue;
+
+      // 出現確率（沿岸・低地ほど高密度）
+      const prob = nearSea ? 0.72 : h < 240 ? 0.48 : 0.25;
+      if (cellRng.next() > prob) continue;
+
+      const culture: CultureId =
+        rid !== REALM_NONE && world.realms[rid]
+          ? world.realms[rid].culture
+          : "imperial";
+      const name = generateCulturePlaceName(culture, nearSea ? "port" : "village", cellRng, used);
+      villages.push({ nx, ny, name, isPort: nearSea });
+      if (villages.length >= 28) return villages;
+    }
+  }
+
+  return villages;
+}
+
+/**
+ * ナポレオン戦争時代の人文オーバーレイ（帝国街道・地方街道・帆船航路・都市記号・局所集落・衝突回避カタカナ地名）
+ */
+function drawRegionalHumanOverlay(
+  ctx: CanvasRenderingContext2D,
+  result: RegionalRenderResult,
+  world: WorldTectonicsData,
+  grid: BakedMapGrid,
+  isLightTheme: boolean,
+  scaleFactor: number
+): void {
+  const { width, height, viewport, viewWidthKm } = result;
+  const span = 1 / viewport.zoom;
+  const minMx = viewport.centerX - span * 0.5;
+  const minMy = viewport.centerY - span * 0.5;
+
+  const projectToView = (lon: number, lat: number): [number, number] => {
+    const [mxRaw, my] = lonLatToMercatorNorm(lon, lat);
+    let dx = mxRaw - viewport.centerX;
+    if (dx > 0.5) dx -= 1;
+    if (dx < -0.5) dx += 1;
+    return [((viewport.centerX + dx - minMx) / span) * width, ((my - minMy) / span) * height];
+  };
+
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  // 1. 帆船航路・地方街道・帝国街道の描画
+  const showPostRoads = viewWidthKm < 7500;
+  for (let i = 0; i < world.routes.length; i++) {
+    const route = world.routes[i];
+    if (route.kind === "post_road" && !showPostRoads) continue;
+    const pts = route.points;
+    const count = pts.length / 2;
+    if (count < 2) continue;
+
+    // ビューポート交差の簡易チェック＆座標変換（画面座標の折り返しジャンプを確実に分割）
+    const chunks: number[][] = [];
+    let cur: number[] = [];
+    let prevX = 0;
+    let prevY = 0;
+    let touchesView = false;
+
+    for (let k = 0; k < count; k++) {
+      const lon = pts[k * 2];
+      const lat = pts[k * 2 + 1];
+      const [x, y] = projectToView(lon, lat);
+      if (
+        cur.length > 0 &&
+        (Math.abs(x - prevX) > width * 0.42 || Math.abs(y - prevY) > height * 0.42)
+      ) {
+        if (cur.length >= 4) chunks.push(cur);
+        cur = [];
+      }
+      if (x >= -width * 0.15 && x <= width * 1.15 && y >= -height * 0.15 && y <= height * 1.15) {
+        touchesView = true;
+      }
+      cur.push(x, y);
+      prevX = x;
+      prevY = y;
+    }
+    if (cur.length >= 4) chunks.push(cur);
+    if (!touchesView || chunks.length === 0) continue;
+
+    for (let c = 0; c < chunks.length; c++) {
+      const smooth = smooth2DPath(chunks[c]);
+      const sc = smooth.length / 2;
+
+      if (route.kind === "sea_lane") {
+        ctx.setLineDash([6 * scaleFactor, 5 * scaleFactor]);
+        ctx.strokeStyle = isLightTheme
+          ? "rgba(44, 106, 158, 0.48)"
+          : "rgba(164, 220, 255, 0.44)";
+        ctx.lineWidth = (viewWidthKm < 2000 ? 1.5 : 1.15) * scaleFactor;
+        ctx.beginPath();
+        ctx.moveTo(smooth[0], smooth[1]);
+        for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
+        ctx.stroke();
+      } else if (route.kind === "imperial_road") {
+        ctx.setLineDash([]);
+        const roadW = (viewWidthKm < 600 ? 2.8 : viewWidthKm < 3000 ? 2.1 : 1.4) * scaleFactor;
+        // 外縁ケース線 + 帝国街道の暖色コア（Googleマップ幹線＋19世紀街道の視認性）
+        ctx.strokeStyle = isLightTheme
+          ? "rgba(255, 252, 244, 0.88)"
+          : "rgba(18, 22, 30, 0.72)";
+        ctx.lineWidth = roadW + 1.5 * scaleFactor;
+        ctx.beginPath();
+        ctx.moveTo(smooth[0], smooth[1]);
+        for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
+        ctx.stroke();
+
+        ctx.strokeStyle = isLightTheme
+          ? "rgba(196, 108, 62, 0.88)"
+          : "rgba(244, 186, 106, 0.86)";
+        ctx.lineWidth = roadW;
+        ctx.beginPath();
+        ctx.moveTo(smooth[0], smooth[1]);
+        for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
+        ctx.stroke();
+      } else {
+        // 地方街道・郵便馬車道
+        ctx.setLineDash([]);
+        const roadW = (viewWidthKm < 600 ? 1.7 : 1.15) * scaleFactor;
+        ctx.strokeStyle = isLightTheme
+          ? "rgba(255, 255, 255, 0.75)"
+          : "rgba(16, 20, 28, 0.55)";
+        ctx.lineWidth = roadW + 1.1 * scaleFactor;
+        ctx.beginPath();
+        ctx.moveTo(smooth[0], smooth[1]);
+        for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
+        ctx.stroke();
+
+        ctx.strokeStyle = isLightTheme
+          ? "rgba(162, 132, 92, 0.76)"
+          : "rgba(222, 206, 162, 0.72)";
+        ctx.lineWidth = roadW;
+        ctx.beginPath();
+        ctx.moveTo(smooth[0], smooth[1]);
+        for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
+        ctx.stroke();
+      }
+    }
+  }
+  ctx.setLineDash([]);
+
+  // 2. 広域・都道府県スケール時の局所村落・漁村＆細街路
+  const localVillages = generateLocalVillagesForViewport(result, world, grid);
+  if (localVillages.length >= 2) {
+    ctx.strokeStyle = isLightTheme
+      ? "rgba(154, 134, 104, 0.54)"
+      : "rgba(226, 214, 178, 0.45)";
+    ctx.lineWidth = 1.05 * scaleFactor;
+    for (let i = 0; i < localVillages.length; i++) {
+      const a = localVillages[i];
+      let bestJ = -1;
+      let bestD = 0.28;
+      for (let j = i + 1; j < localVillages.length; j++) {
+        const b = localVillages[j];
+        const d = Math.hypot(a.nx - b.nx, a.ny - b.ny);
+        if (d < bestD) {
+          // 中点が海（水域）を横断する場合は陸上支線道路を引かない
+          const mxPx = Math.max(0, Math.min(width - 1, Math.floor(((a.nx + b.nx) * 0.5) * width)));
+          const myPx = Math.max(0, Math.min(height - 1, Math.floor(((a.ny + b.ny) * 0.5) * height)));
+          if (result.elevation[myPx * width + mxPx] >= 0) {
+            bestD = d;
+            bestJ = j;
+          }
+        }
+      }
+      if (bestJ >= 0) {
+        const b = localVillages[bestJ];
+        const x0 = a.nx * width;
+        const y0 = a.ny * height;
+        const x1 = b.nx * width;
+        const y1 = b.ny * height;
+        const cx = (x0 + x1) * 0.5 + (y0 - y1) * 0.08;
+        const cy = (y0 + y1) * 0.5 + (x1 - x0) * 0.08;
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.quadraticCurveTo(cx, cy, x1, y1);
+        ctx.stroke();
+      }
+    }
+  }
+
+  // 3. ラベル衝突回避レジストリ
+  const placedLabels: LabelRect[] = [];
+  const tryPlaceLabel = (
+    text: string,
+    x: number,
+    y: number,
+    font: string,
+    fillColor: string,
+    haloColor: string,
+    haloWidth: number,
+    align: CanvasTextAlign = "center",
+    pad = 3
+  ): boolean => {
+    ctx.font = font;
+    const metrics = ctx.measureText(text);
+    const w = metrics.width;
+    const h = parseInt(font.match(/(\d+)px/)?.[1] || "12", 10) * 1.18;
+    const x0 = align === "center" ? x - w * 0.5 - pad : x - pad;
+    const x1 = align === "center" ? x + w * 0.5 + pad : x + w + pad;
+    const y0 = y - h * 0.5 - pad;
+    const y1 = y + h * 0.5 + pad;
+
+    if (x0 < 6 || x1 > width - 6 || y0 < 22 * scaleFactor || y1 > height - 48 * scaleFactor) {
+      return false;
+    }
+    for (let i = 0; i < placedLabels.length; i++) {
+      const r = placedLabels[i];
+      if (!(x1 < r.x0 || x0 > r.x1 || y1 < r.y0 || y0 > r.y1)) {
+        return false;
+      }
+    }
+    placedLabels.push({ x0, y0, x1, y1 });
+    ctx.textAlign = align;
+    ctx.textBaseline = "middle";
+    ctx.lineWidth = haloWidth;
+    ctx.strokeStyle = haloColor;
+    ctx.strokeText(text, x, y);
+    ctx.fillStyle = fillColor;
+    ctx.fillText(text, x, y);
+    return true;
+  };
+
+  const labelHalo = isLightTheme ? "rgba(255, 255, 255, 0.9)" : "rgba(8, 14, 24, 0.88)";
+  const primaryText = isLightTheme ? "#1d2c3c" : "#f2f6fc";
+  const secondaryText = isLightTheme ? "#35495e" : "#d6e4f8";
+
+  // 4. 国家名ラベル（全球〜広域ズームで大きく品格ある表示）
+  if (viewWidthKm > 300) {
+    const realmFontPx = Math.round((viewWidthKm > 8000 ? 13 : 16) * scaleFactor);
+    const realmFont = `700 ${realmFontPx}px "Yu Gothic UI", "Hiragino Sans", system-ui, sans-serif`;
+    for (let i = 0; i < world.realms.length; i++) {
+      const realm = world.realms[i];
+      if (realm.landVertices < 80) continue;
+      const [rx, ry] = projectToView(realm.centerLon, realm.centerLat);
+      if (rx < 0 || rx > width || ry < 0 || ry > height) continue;
+      tryPlaceLabel(
+        realm.name,
+        rx,
+        ry,
+        realmFont,
+        isLightTheme ? "#2c2233" : "#fff5dc",
+        labelHalo,
+        3.8 * scaleFactor,
+        "center",
+        5 * scaleFactor
+      );
+    }
+  }
+
+  // 5. 都市・要塞・港湾・宿場町マーカーとズーム階層別ラベル
+  const showMajorCities = viewWidthKm < 9000;
+  const showTowns = viewWidthKm < 3200;
+
+  // 重要度順（首都 -> 主要港湾/要塞/都市 -> 宿場町）で描画・ラベル配置
+  const priorityOrder: Record<string, number> = {
+    capital: 0,
+    port: 1,
+    fortress: 2,
+    city: 3,
+    town: 4,
+  };
+  const sortedSettlements = [...world.settlements].sort(
+    (a, b) => (priorityOrder[a.kind] ?? 9) - (priorityOrder[b.kind] ?? 9)
+  );
+
+  for (let i = 0; i < sortedSettlements.length; i++) {
+    const s = sortedSettlements[i];
+    if (s.kind === "town" && !showTowns) continue;
+    if (s.kind !== "capital" && s.kind !== "town" && !showMajorCities) continue;
+
+    const [x, y] = projectToView(s.lon, s.lat);
+    if (x < -12 || x > width + 12 || y < -12 || y > height + 12) continue;
+
+    if (s.kind === "capital") {
+      // 帝都・王都: 紅色の二重丸マーカー
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "#b82e2e";
+      ctx.lineWidth = 1.8 * scaleFactor;
+      ctx.beginPath();
+      ctx.arc(x, y, 4.8 * scaleFactor, 0, TWO_PI);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#c83232";
+      ctx.beginPath();
+      ctx.arc(x, y, 2.4 * scaleFactor, 0, TWO_PI);
+      ctx.fill();
+
+      const font = `700 ${Math.round(12.5 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
+      tryPlaceLabel(
+        s.name,
+        x + 8 * scaleFactor,
+        y,
+        font,
+        isLightTheme ? "#7a1b1b" : "#ffd6d6",
+        labelHalo,
+        3.2 * scaleFactor,
+        "left"
+      );
+    } else if (s.kind === "fortress") {
+      // 要塞都市: ヴォーバン星形要塞を意識した菱形マーカー
+      const sz = 4.2 * scaleFactor;
+      ctx.fillStyle = "#5a4838";
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.4 * scaleFactor;
+      ctx.beginPath();
+      ctx.moveTo(x, y - sz);
+      ctx.lineTo(x + sz, y);
+      ctx.lineTo(x, y + sz);
+      ctx.lineTo(x - sz, y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      const font = `600 ${Math.round(11 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
+      tryPlaceLabel(
+        `${s.name}要塞`,
+        x + 7 * scaleFactor,
+        y,
+        font,
+        primaryText,
+        labelHalo,
+        2.8 * scaleFactor,
+        "left"
+      );
+    } else if (s.kind === "port") {
+      // 主要港湾都市: 濃紺のリングマーカー
+      ctx.fillStyle = "#e8f4fc";
+      ctx.strokeStyle = "#1d5b8c";
+      ctx.lineWidth = 1.8 * scaleFactor;
+      ctx.beginPath();
+      ctx.arc(x, y, 3.8 * scaleFactor, 0, TWO_PI);
+      ctx.fill();
+      ctx.stroke();
+
+      const font = `600 ${Math.round(11.5 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
+      tryPlaceLabel(
+        s.name,
+        x + 7 * scaleFactor,
+        y,
+        font,
+        isLightTheme ? "#16466c" : "#cfeaff",
+        labelHalo,
+        2.8 * scaleFactor,
+        "left"
+      );
+    } else if (s.kind === "city") {
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 1.6 * scaleFactor;
+      ctx.beginPath();
+      ctx.arc(x, y, 3.5 * scaleFactor, 0, TWO_PI);
+      ctx.fill();
+      ctx.stroke();
+
+      const font = `600 ${Math.round(11 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
+      tryPlaceLabel(
+        s.name,
+        x + 7 * scaleFactor,
+        y,
+        font,
+        primaryText,
+        labelHalo,
+        2.8 * scaleFactor,
+        "left"
+      );
+    } else {
+      // 地方の宿場町
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "#5b697a";
+      ctx.lineWidth = 1.2 * scaleFactor;
+      ctx.beginPath();
+      ctx.arc(x, y, 2.6 * scaleFactor, 0, TWO_PI);
+      ctx.fill();
+      ctx.stroke();
+
+      const font = `500 ${Math.round(10.5 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
+      tryPlaceLabel(
+        s.name,
+        x + 6 * scaleFactor,
+        y,
+        font,
+        secondaryText,
+        labelHalo,
+        2.5 * scaleFactor,
+        "left"
+      );
+    }
+  }
+
+  // 6. 局所村落・漁港マーカー＆ラベル（都道府県スケールでGoogleマップ風の密度を実現）
+  if (localVillages.length > 0) {
+    const vFont = `500 ${Math.round(10.5 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
+    for (let i = 0; i < localVillages.length; i++) {
+      const v = localVillages[i];
+      const x = v.nx * width;
+      const y = v.ny * height;
+
+      ctx.fillStyle = v.isPort ? "#dff0fc" : "#fffcf5";
+      ctx.strokeStyle = v.isPort ? "#2c6b96" : "#64748b";
+      ctx.lineWidth = 1.15 * scaleFactor;
+      ctx.beginPath();
+      ctx.arc(x, y, 2.3 * scaleFactor, 0, TWO_PI);
+      ctx.fill();
+      ctx.stroke();
+
+      tryPlaceLabel(
+        v.name,
+        x + 5.5 * scaleFactor,
+        y,
+        vFont,
+        secondaryText,
+        labelHalo,
+        2.4 * scaleFactor,
+        "left"
+      );
+    }
   }
 
   ctx.restore();

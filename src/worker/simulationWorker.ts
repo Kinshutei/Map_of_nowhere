@@ -33,6 +33,8 @@ export interface WorkerRenderRegionRequest {
   layer: MapLayer;
   showHydrology: boolean;
   showGraticule: boolean;
+  showBorders?: boolean;
+  showHumanGeo?: boolean;
   isExport?: boolean;
 }
 
@@ -141,6 +143,8 @@ workerScope.onmessage = (event: MessageEvent<WorkerRequestMessage>) => {
         data.riverSegments.buffer,
         data.biomeId.buffer,
         data.koppenId.buffer,
+        data.realmIds.buffer,
+        ...data.routes.map((rt) => rt.points.buffer),
         grid.elevation.buffer,
         grid.plateId.buffer,
         grid.crustType.buffer,
@@ -158,6 +162,7 @@ workerScope.onmessage = (event: MessageEvent<WorkerRequestMessage>) => {
         grid.waterBodyType.buffer,
         grid.biomeId.buffer,
         grid.koppenId.buffer,
+        grid.realmId.buffer,
       ];
 
       const resultMsg: WorkerResultMessage = {
@@ -195,7 +200,9 @@ workerScope.onmessage = (event: MessageEvent<WorkerRequestMessage>) => {
         msg.height,
         msg.layer,
         msg.showHydrology,
-        msg.showGraticule
+        msg.showGraticule,
+        msg.showBorders ?? true,
+        msg.showHumanGeo ?? true
       );
 
       const transferList: Transferable[] = [

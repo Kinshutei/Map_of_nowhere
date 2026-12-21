@@ -23,6 +23,7 @@ import {
   BOUNDARY_TRANSFORM,
   classifyPointBiome,
   KOPPEN_LABELS,
+  REALM_NONE,
   WATER_BODY_FRESHWATER_LAKE,
   WATER_BODY_NONE,
   WATER_BODY_SALT_LAKE,
@@ -39,6 +40,7 @@ export type { MapProjection } from "./projections";
 
 export type MapLayer =
   | "atlas"
+  | "political"
   | "satellite"
   | "biome"
   | "terrain"
@@ -70,6 +72,7 @@ export interface BakedMapGrid {
   waterBodyType: Uint8Array;
   biomeId: Uint8Array;
   koppenId: Uint8Array;
+  realmId: Uint8Array;
 }
 
 export interface PointInspection {
@@ -92,6 +95,9 @@ export interface PointInspection {
   waterBodyLabel: string;
   biomeLabel: string;
   koppenLabel: string;
+  realmLabel: string;
+  cultureLabel: string;
+  nearestSettlementLabel: string;
 }
 
 const TWO_PI = Math.PI * 2;
@@ -124,6 +130,8 @@ export function bakeEquirectangularGrid(
   const waterBodyType = new Uint8Array(total);
   const biomeId = new Uint8Array(total);
   const koppenId = new Uint8Array(total);
+  const realmId = new Uint8Array(total);
+  realmId.fill(REALM_NONE);
   const filled = new Uint8Array(total);
 
   const {
@@ -148,6 +156,7 @@ export function bakeEquirectangularGrid(
     waterBodyType: vWaterBody,
     biomeId: vBiome,
     koppenId: vKoppen,
+    realmIds: vRealm,
   } = world;
 
   const lonToX = (lon: number) => ((lon + Math.PI) / TWO_PI) * width;
@@ -218,6 +227,7 @@ export function bakeEquirectangularGrid(
           waterBodyType[idx] = vWaterBody[dom];
           biomeId[idx] = vBiome[dom];
           koppenId[idx] = vKoppen[dom];
+          realmId[idx] = vRealm[dom];
         }
       }
     }
@@ -295,6 +305,7 @@ export function bakeEquirectangularGrid(
         waterBodyType[idx] = waterBodyType[srcIdx];
         biomeId[idx] = biomeId[srcIdx];
         koppenId[idx] = koppenId[srcIdx];
+        realmId[idx] = realmId[srcIdx];
         filled[idx] = 1;
       }
     }
@@ -371,6 +382,7 @@ export function bakeEquirectangularGrid(
     waterBodyType,
     biomeId,
     koppenId,
+    realmId,
   };
 }
 
@@ -385,7 +397,9 @@ export function renderMapToCanvas(
   layer: MapLayer,
   showGraticule: boolean,
   showHydrology = true,
-  projection: MapProjection = "equirectangular"
+  projection: MapProjection = "equirectangular",
+  showBorders = true,
+  showHumanGeo = true
 ): void {
   const { width, height } = grid;
   if (canvas.width !== width || canvas.height !== height) {
@@ -397,7 +411,13 @@ export function renderMapToCanvas(
   if (!ctx) return;
 
   // 1. まず正距円筒のベースピクセル RGBA バッファを生成
-  const equirectRgba = renderBaseEquirectPixels(world, grid, layer, showHydrology);
+  const equirectRgba = renderBaseEquirectPixels(
+    world,
+    grid,
+    layer,
+    showHydrology,
+    showBorders
+  );
 
   // 2. 選択された 2D 図法へピクセルを投影
   const outImg = ctx.createImageData(width, height);
@@ -439,10 +459,11 @@ export function renderMapToCanvas(
     drawProjectionOutline(ctx, projection, width, height);
   }
 
-  // 4. ベクター重ね描き（河川・グリッド・矢印を図法の曲線に沿って鮮明描画）
+  // 4. ベクター重ね描き（河川・グリッド・人文・矢印を図法の曲線に沿って鮮明描画）
   if (
     layer === "hydrology" ||
     ((layer === "atlas" ||
+      layer === "political" ||
       layer === "terrain" ||
       layer === "satellite" ||
       layer === "biome") &&
@@ -455,12 +476,26 @@ export function renderMapToCanvas(
       height,
       layer === "hydrology",
       projection,
-      layer === "atlas"
+      layer === "atlas" || layer === "political"
     );
   }
 
   if (showGraticule) {
     drawGraticule(ctx, width, height, projection);
+  }
+
+  if (
+    (layer === "political" || layer === "atlas" || layer === "satellite") &&
+    showHumanGeo
+  ) {
+    drawGlobalHumanOverlay(
+      ctx,
+      world,
+      width,
+      height,
+      projection,
+      layer === "atlas" || layer === "political"
+    );
   }
 
   if (layer === "plates") {
@@ -545,6 +580,60 @@ export function inspectGeoPoint(
     kId = classified.koppenId;
   }
 
+  let rId = elevationMeters >= 0 ? grid.realmId[idx] : REALM_NONE;
+  if (elevationMeters >= 0 && rId === REALM_NONE) {
+    const pxL = (px - 1 + grid.width) % grid.width;
+    const pxR = (px + 1) % grid.width;
+    const pyU = Math.max(0, py - 1) * grid.width;
+    const pyD = Math.min(grid.height - 1, py + 1) * grid.width;
+    const cands = [
+      grid.realmId[py * grid.width + pxL],
+      grid.realmId[py * grid.width + pxR],
+      grid.realmId[pyU + px],
+      grid.realmId[pyD + px],
+    ];
+    for (let c = 0; c < 4; c++) {
+      if (cands[c] !== REALM_NONE) {
+        rId = cands[c];
+        break;
+      }
+    }
+  }
+  const realm = rId !== REALM_NONE ? world.realms[rId] : undefined;
+  const realmLabel =
+    elevationMeters < 0
+      ? "公海"
+      : realm
+        ? realm.name
+        : "無主地・未開地";
+  const cultureLabel = realm ? realm.cultureLabel : "—";
+
+  // 最寄り都市・要塞・港湾を大円距離で検索
+  let nearestSettlementLabel = "—";
+  if (world.settlements.length > 0) {
+    const cosLat = Math.cos(lat);
+    const px3 = cosLat * Math.cos(lon);
+    const py3 = Math.sin(lat);
+    const pz3 = cosLat * Math.sin(lon);
+    let bestDistKm = Infinity;
+    let bestS = world.settlements[0];
+    for (let i = 0; i < world.settlements.length; i++) {
+      const s = world.settlements[i];
+      const sc = Math.cos(s.lat);
+      const dot =
+        px3 * (sc * Math.cos(s.lon)) +
+        py3 * Math.sin(s.lat) +
+        pz3 * (sc * Math.sin(s.lon));
+      const dKm = Math.acos(Math.max(-1, Math.min(1, dot))) * 6371;
+      if (dKm < bestDistKm) {
+        bestDistKm = dKm;
+        bestS = s;
+      }
+    }
+    const kindJp = formatSettlementKindLabel(bestS.kind);
+    nearestSettlementLabel = `${bestS.name}（${kindJp}・約 ${Math.round(bestDistKm).toLocaleString()} km）`;
+  }
+
   return {
     latDeg,
     lonDeg,
@@ -565,6 +654,9 @@ export function inspectGeoPoint(
     waterBodyLabel,
     biomeLabel: BIOME_LABELS[bId] ?? "不明",
     koppenLabel: KOPPEN_LABELS[kId] ?? "不明",
+    realmLabel,
+    cultureLabel,
+    nearestSettlementLabel,
   };
 }
 
@@ -584,7 +676,8 @@ function renderBaseEquirectPixels(
   world: WorldTectonicsData,
   grid: BakedMapGrid,
   layer: MapLayer,
-  showHydrology: boolean
+  showHydrology: boolean,
+  showBorders = true
 ): Uint8ClampedArray {
   const {
     width,
@@ -600,6 +693,7 @@ function renderBaseEquirectPixels(
     riverFluxM3s,
     waterBodyType,
     biomeId,
+    realmId,
   } = grid;
 
   const data = new Uint8ClampedArray(width * height * 4);
@@ -638,11 +732,55 @@ function renderBaseEquirectPixels(
           elevation[pyUp + px] < 0 ||
           elevation[pyDown + px] < 0);
 
+      const rid = h >= 0 ? realmId[idx] : REALM_NONE;
+      const isRealmBorder =
+        h >= 0 &&
+        rid !== REALM_NONE &&
+        ((elevation[row + pxL] >= 0 && realmId[row + pxL] !== rid) ||
+          (elevation[row + pxR] >= 0 && realmId[row + pxR] !== rid) ||
+          (elevation[pyUp + px] >= 0 && realmId[pyUp + px] !== rid) ||
+          (elevation[pyDown + px] >= 0 && realmId[pyDown + px] !== rid));
+
       let r = 0;
       let g = 0;
       let b = 0;
 
-      if (layer === "atlas") {
+      if (layer === "political") {
+        if (h < 0) {
+          [r, g, b] = atlasOceanColor(h);
+          const seaMod = 0.96 + 0.06 * Math.max(0, Math.min(1, light));
+          r *= seaMod;
+          g *= seaMod;
+          b *= seaMod;
+        } else {
+          const wb = showHydrology ? waterBodyType[idx] : WATER_BODY_NONE;
+          if (wb === WATER_BODY_FRESHWATER_LAKE) {
+            r = 140;
+            g = 204;
+            b = 238;
+          } else if (wb === WATER_BODY_SALT_LAKE) {
+            r = 160;
+            g = 216;
+            b = 228;
+          } else {
+            const realm = rid !== REALM_NONE ? world.realms[rid] : undefined;
+            const baseCol: [number, number, number] = realm ? realm.color : [224, 226, 220];
+            const reliefMod = 0.85 + 0.22 * Math.max(0, Math.min(1, light));
+            r = baseCol[0] * reliefMod;
+            g = baseCol[1] * reliefMod;
+            b = baseCol[2] * reliefMod;
+            if (isRealmBorder) {
+              r = r * 0.42 + 68 * 0.58;
+              g = g * 0.42 + 44 * 0.58;
+              b = b * 0.42 + 52 * 0.58;
+            } else if (isCoast) {
+              r = r * 0.62 + 86 * 0.38;
+              g = g * 0.62 + 132 * 0.38;
+              b = b * 0.62 + 168 * 0.38;
+            }
+          }
+        }
+      } else if (layer === "atlas") {
         if (h < 0) {
           [r, g, b] = atlasOceanColor(h);
           const seaMod = 0.96 + 0.06 * Math.max(0, Math.min(1, light));
@@ -671,7 +809,11 @@ function renderBaseEquirectPixels(
             r *= reliefMod;
             g *= reliefMod;
             b *= reliefMod;
-            if (isCoast) {
+            if (showBorders && isRealmBorder) {
+              r = r * 0.48 + 132 * 0.52;
+              g = g * 0.48 + 72 * 0.52;
+              b = b * 0.48 + 86 * 0.52;
+            } else if (isCoast) {
               r = r * 0.62 + 108 * 0.38;
               g = g * 0.62 + 166 * 0.38;
               b = b * 0.62 + 202 * 0.38;
@@ -1186,6 +1328,115 @@ function drawWindAndCurrentArrows(
         drawArrow(ctx, px, py, (we / mag) * len, (-wn / mag) * len, 4 * resScale);
       }
     }
+  }
+
+  ctx.restore();
+}
+
+export function formatSettlementKindLabel(kind: string): string {
+  switch (kind) {
+    case "capital":
+      return "首都";
+    case "port":
+      return "主要港湾";
+    case "fortress":
+      return "要塞都市";
+    case "city":
+      return "主要都市";
+    case "town":
+      return "宿場町・地方都市";
+    default:
+      return "集落";
+  }
+}
+
+/** 全球図法・3D地球儀テクスチャ用のナポレオン時代人文オーバーレイ（帝国街道・航路・首都・国名） */
+function drawGlobalHumanOverlay(
+  ctx: CanvasRenderingContext2D,
+  world: WorldTectonicsData,
+  width: number,
+  height: number,
+  projection: MapProjection,
+  isLightTheme: boolean
+): void {
+  const resScale = width / 1200;
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  // 1. 帆船航路 & 帝国街道
+  for (let i = 0; i < world.routes.length; i++) {
+    const route = world.routes[i];
+    if (route.kind === "post_road") continue; // 全球俯瞰では主要街道と航路のみ表示
+    const pts = route.points;
+    const count = pts.length / 2;
+    if (count < 2) continue;
+
+    if (route.kind === "sea_lane") {
+      ctx.setLineDash([4 * resScale, 4 * resScale]);
+      ctx.strokeStyle = isLightTheme
+        ? "rgba(42, 102, 152, 0.42)"
+        : "rgba(156, 214, 255, 0.38)";
+      ctx.lineWidth = 1.0 * resScale;
+    } else {
+      ctx.setLineDash([]);
+      ctx.strokeStyle = isLightTheme
+        ? "rgba(166, 86, 54, 0.58)"
+        : "rgba(246, 198, 124, 0.62)";
+      ctx.lineWidth = 1.2 * resScale;
+    }
+
+    ctx.beginPath();
+    let started = false;
+    let prevX = 0;
+    for (let k = 0; k < count; k++) {
+      const lon = pts[k * 2];
+      const lat = pts[k * 2 + 1];
+      const [x, y] = projectLonLat(lon, lat, projection, width, height);
+      if (started && Math.abs(x - prevX) > width * 0.42) {
+        ctx.stroke();
+        ctx.beginPath();
+        started = false;
+      }
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+      prevX = x;
+    }
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  // 2. 首都マーカー
+  for (let i = 0; i < world.settlements.length; i++) {
+    const s = world.settlements[i];
+    if (s.kind !== "capital") continue;
+    const [x, y] = projectLonLat(s.lon, s.lat, projection, width, height);
+    ctx.fillStyle = "#c83838";
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1.4 * resScale;
+    ctx.beginPath();
+    ctx.arc(x, y, 3.2 * resScale, 0, TWO_PI);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // 3. 国家名ラベル
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = `700 ${Math.round(11.5 * resScale)}px "Yu Gothic UI", "Hiragino Sans", system-ui, sans-serif`;
+  for (let i = 0; i < world.realms.length; i++) {
+    const r = world.realms[i];
+    if (r.landVertices < 120) continue;
+    const [x, y] = projectLonLat(r.centerLon, r.centerLat, projection, width, height);
+    ctx.lineWidth = 3.2 * resScale;
+    ctx.strokeStyle = isLightTheme ? "rgba(255, 255, 255, 0.86)" : "rgba(10, 16, 28, 0.85)";
+    ctx.strokeText(r.name, x, y);
+    ctx.fillStyle = isLightTheme ? "#223042" : "#f2f6fc";
+    ctx.fillText(r.name, x, y);
   }
 
   ctx.restore();

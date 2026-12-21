@@ -1,6 +1,61 @@
 export type PlateCrustType = "continental" | "oceanic";
 export type PlateScale = "major" | "micro";
 
+export type CultureId =
+  | "imperial"
+  | "mediterranean"
+  | "nordic"
+  | "steppe"
+  | "desert"
+  | "maritime";
+
+export type SettlementKind = "capital" | "city" | "port" | "fortress" | "town";
+
+export type RouteKind = "imperial_road" | "post_road" | "sea_lane";
+
+export const REALM_NONE = 255;
+
+export interface RealmInfo {
+  id: number;
+  /** 正式国名（例: ヴァルモン帝国） */
+  name: string;
+  /** 短縮名（例: ヴァルモン） */
+  shortName: string;
+  /** 政体（例: 帝国 / 王国 / 共和国 / 大公国 / 首長国） */
+  government: string;
+  culture: CultureId;
+  cultureLabel: string;
+  color: [number, number, number];
+  capitalCityId: number;
+  center: [number, number, number];
+  centerLon: number;
+  centerLat: number;
+  landVertices: number;
+  populationEst: number;
+}
+
+export interface SettlementInfo {
+  id: number;
+  name: string;
+  kind: SettlementKind;
+  realmId: number;
+  culture: CultureId;
+  lon: number;
+  lat: number;
+  elevationMeters: number;
+  population: number;
+  isCoastal: boolean;
+}
+
+export interface TradeRoute {
+  id: number;
+  kind: RouteKind;
+  fromCityId: number;
+  toCityId: number;
+  /** 2要素1組 [lon0, lat0, lon1, lat1, ...] */
+  points: Float32Array;
+}
+
 export const BOUNDARY_NONE = 0;
 export const BOUNDARY_CONVERGENT_COLLISION = 1; // 大陸×大陸（ヒマラヤ型造山帯）
 export const BOUNDARY_CONVERGENT_SUBDUCTION_UPPER = 2; // 沈み込み上盤（アンデス・島弧側）
@@ -110,6 +165,8 @@ export interface WorldStats {
   grasslandLandRatio: number;
   desertLandRatio: number;
   iceTundraLandRatio: number;
+  realmCount: number;
+  settlementCount: number;
   generationTimeMs: number;
 }
 
@@ -177,6 +234,14 @@ export interface WorldTectonicsData {
   biomeId: Uint8Array;
   /** ケッペン気候区分 ID (KOPPEN_* 定数) */
   koppenId: Uint8Array;
+  /** 所属国家 ID (0..N-1, 255=海洋・無主地) */
+  realmIds: Uint8Array;
+  /** 国家一覧（ナポレオン戦争時代想定） */
+  realms: RealmInfo[];
+  /** 都市・要塞・港湾・宿場町一覧 */
+  settlements: SettlementInfo[];
+  /** 帝国街道・地方街道・主要帆船航路 */
+  routes: TradeRoute[];
   /** プレート一覧 */
   plates: PlateInfo[];
   /** 生成結果の統計情報 */

@@ -1,5 +1,6 @@
 import { classifyBiomes } from "./biome";
 import { generateClimate } from "./climate";
+import { generateHumanGeography } from "./humanGeography";
 import { simulateHydrologyAndErosion } from "./hydrology";
 import { createIcosphereMesh } from "./icosphere";
 import { generateTectonics, type ProgressCallback } from "./tectonics";
@@ -11,6 +12,11 @@ export { generateTectonics } from "./tectonics";
 export { generateClimate } from "./climate";
 export { simulateHydrologyAndErosion } from "./hydrology";
 export { classifyBiomes, classifyPointBiome, BIOME_LABELS, KOPPEN_LABELS } from "./biome";
+export {
+  generateHumanGeography,
+  generateCulturePlaceName,
+  CULTURE_LABELS,
+} from "./humanGeography";
 
 const meshCache = new Map<number, SphericalMesh>();
 
@@ -46,7 +52,7 @@ export function generateWorld(
     onProgress
   );
 
-  onProgress?.("植生バイオームと気候区分を分類中", 0.99);
+  onProgress?.("植生バイオームと気候区分を分類中", 0.94);
   const biome = classifyBiomes(
     tectonics.elevation,
     mesh.latitudes,
@@ -55,6 +61,19 @@ export function generateWorld(
     climate.precipitationMm,
     hydrology.riverFluxM3s,
     climate.windEast
+  );
+
+  const human = generateHumanGeography(
+    mesh,
+    params.seed,
+    tectonics.elevation,
+    climate.temperatureC,
+    climate.tempRangeC,
+    climate.precipitationMm,
+    hydrology.riverFluxM3s,
+    hydrology.waterBodyType,
+    biome.biomeId,
+    onProgress
   );
 
   // 侵食後の陸地標高統計（最高標高・平均陸高）を再集計して整合させる
@@ -99,6 +118,10 @@ export function generateWorld(
     riverSegments: hydrology.riverSegments,
     biomeId: biome.biomeId,
     koppenId: biome.koppenId,
+    realmIds: human.realmIds,
+    realms: human.realms,
+    settlements: human.settlements,
+    routes: human.routes,
     plates: tectonics.plates,
     stats: {
       ...tectonics.baseStats,
@@ -115,6 +138,8 @@ export function generateWorld(
       grasslandLandRatio: biome.grasslandLandRatio,
       desertLandRatio: biome.desertLandRatio,
       iceTundraLandRatio: biome.iceTundraLandRatio,
+      realmCount: human.realms.length,
+      settlementCount: human.settlements.length,
       generationTimeMs: Math.round(performance.now() - startTime),
     },
   };

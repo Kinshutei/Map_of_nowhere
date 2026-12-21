@@ -60,6 +60,7 @@ type ViewMode = "2d" | "3d";
 
 const LAYER_OPTIONS: ReadonlyArray<{ id: MapLayer; label: string }> = [
   { id: "atlas", label: "地図アプリ風" },
+  { id: "political", label: "政治・国家" },
   { id: "satellite", label: "衛星・植生" },
   { id: "biome", label: "バイオーム" },
   { id: "terrain", label: "自然地形" },
@@ -104,6 +105,8 @@ export function App() {
   const [layer, setLayer] = useState<MapLayer>("atlas");
   const [showGraticule, setShowGraticule] = useState(true);
   const [showHydrology, setShowHydrology] = useState(true);
+  const [showBorders, setShowBorders] = useState(true);
+  const [showHumanGeo, setShowHumanGeo] = useState(true);
   const [mercatorView, setMercatorView] = useState<MercatorViewport>(DEFAULT_MERCATOR_VIEW);
   const [renderedMercatorView, setRenderedMercatorView] = useState<MercatorViewport | null>(null);
   const [isRenderingRegion, setIsRenderingRegion] = useState(false);
@@ -165,6 +168,8 @@ export function App() {
       targetLayer: MapLayer,
       hydro: boolean,
       grat: boolean,
+      borders: boolean,
+      human: boolean,
       size = REGIONAL_SIZE,
       isExport = false
     ) => {
@@ -185,6 +190,8 @@ export function App() {
         layer: targetLayer,
         showHydrology: hydro,
         showGraticule: grat,
+        showBorders: borders,
+        showHumanGeo: human,
         isExport,
       };
       workerRef.current.postMessage(req);
@@ -326,7 +333,9 @@ export function App() {
           layer,
           showGraticule,
           showHydrology,
-          projection
+          projection,
+          showBorders,
+          showHumanGeo
         );
       }
     } else if (globeTexCanvasRef.current && globeRendererRef.current) {
@@ -337,12 +346,24 @@ export function App() {
         layer,
         showGraticule,
         showHydrology,
-        "equirectangular"
+        "equirectangular",
+        showBorders,
+        showHumanGeo
       );
       globeRendererRef.current.uploadTexture(globeTexCanvasRef.current);
       globeRendererRef.current.render(globeViewRef.current);
     }
-  }, [world, grid, layer, showGraticule, showHydrology, projection, viewMode]);
+  }, [
+    world,
+    grid,
+    layer,
+    showGraticule,
+    showHydrology,
+    showBorders,
+    showHumanGeo,
+    projection,
+    viewMode,
+  ]);
 
   // メルカトル動的 LOD 描画（初回・レイヤー変更は即時、ホイール操作中は 70ms デバウンス）
   const lastImmediateKeyRef = useRef<string>("");
@@ -355,17 +376,31 @@ export function App() {
       regionDebounceRef.current = null;
     }
 
-    const immediateKey = `${world.params.seed}|${world.stats.generationTimeMs}|${layer}|${showHydrology}|${showGraticule}`;
+    const immediateKey = `${world.params.seed}|${world.stats.generationTimeMs}|${layer}|${showHydrology}|${showGraticule}|${showBorders}|${showHumanGeo}`;
     const isImmediate = lastImmediateKeyRef.current !== immediateKey;
     if (isImmediate) {
       lastImmediateKeyRef.current = immediateKey;
-      requestRegionRender(mercatorView, layer, showHydrology, showGraticule);
+      requestRegionRender(
+        mercatorView,
+        layer,
+        showHydrology,
+        showGraticule,
+        showBorders,
+        showHumanGeo
+      );
       return;
     }
 
     regionDebounceRef.current = window.setTimeout(() => {
       regionDebounceRef.current = null;
-      requestRegionRender(mercatorView, layer, showHydrology, showGraticule);
+      requestRegionRender(
+        mercatorView,
+        layer,
+        showHydrology,
+        showGraticule,
+        showBorders,
+        showHumanGeo
+      );
     }, 70);
 
     return () => {
@@ -383,6 +418,8 @@ export function App() {
     layer,
     showHydrology,
     showGraticule,
+    showBorders,
+    showHumanGeo,
     requestRegionRender,
   ]);
 
@@ -468,6 +505,8 @@ export function App() {
         layer,
         showHydrology,
         showGraticule,
+        showBorders,
+        showHumanGeo,
         EXPORT_REGIONAL_SIZE,
         true
       );
@@ -805,6 +844,22 @@ export function App() {
           <label className="checkbox-row">
             <input
               type="checkbox"
+              checked={showBorders}
+              onChange={(e) => setShowBorders(e.target.checked)}
+            />
+            <span>自然国境線を表示</span>
+          </label>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={showHumanGeo}
+              onChange={(e) => setShowHumanGeo(e.target.checked)}
+            />
+            <span>都市・街道・帆船航路・地名を表示</span>
+          </label>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
               checked={showHydrology}
               onChange={(e) => setShowHydrology(e.target.checked)}
             />
@@ -1007,6 +1062,12 @@ export function App() {
                 </dd>
               </div>
               <div>
+                <dt>国家数 / 主要拠点</dt>
+                <dd>
+                  {stats.realmCount} 国 / {stats.settlementCount} 都市・要塞
+                </dd>
+              </div>
+              <div>
                 <dt>生成時間</dt>
                 <dd>{stats.generationTimeMs} ms</dd>
               </div>
@@ -1145,7 +1206,30 @@ export function App() {
         </div>
 
         <div className="legend-bar">
-          {layer === "atlas" ? (
+          {layer === "political" ? (
+            <>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#c83232" }} />
+                帝都・王都
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#5a4838" }} />
+                国境要塞都市
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#1d5b8c" }} />
+                主要港湾
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#c46c3e" }} />
+                帝国街道・地方街道
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#2c6a9e" }} />
+                主要帆船航路（破線）
+              </span>
+            </>
+          ) : layer === "atlas" ? (
             <>
               <span className="legend-item">
                 <i className="swatch" style={{ background: "#96d0ec" }} />
@@ -1384,6 +1468,24 @@ export function App() {
           <h2>地点インスペクタ</h2>
           {inspection ? (
             <div className="inspector-sections">
+              <div className="inspector-group">
+                <h3>人文・国家（19世紀初頭）</h3>
+                <dl className="inspector-list">
+                  <div>
+                    <dt>所属国家</dt>
+                    <dd>{inspection.realmLabel}</dd>
+                  </div>
+                  <div>
+                    <dt>文化圏</dt>
+                    <dd>{inspection.cultureLabel}</dd>
+                  </div>
+                  <div>
+                    <dt>最寄り主要拠点</dt>
+                    <dd>{inspection.nearestSettlementLabel}</dd>
+                  </div>
+                </dl>
+              </div>
+
               <div className="inspector-group">
                 <h3>植生・気候区分</h3>
                 <dl className="inspector-list">
