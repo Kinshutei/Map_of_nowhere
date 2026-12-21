@@ -13,6 +13,37 @@ export const WATER_BODY_NONE = 0;
 export const WATER_BODY_FRESHWATER_LAKE = 1; // 淡水湖（湿潤盆地・地溝湖など）
 export const WATER_BODY_SALT_LAKE = 2; // 塩湖・内陸湖（乾燥盆地）
 
+export const BIOME_OCEAN = 0;
+export const BIOME_ICE_SHEET = 1; // 氷床・万年雪
+export const BIOME_TUNDRA = 2; // ツンドラ
+export const BIOME_ALPINE = 3; // 高山帯・高山荒原
+export const BIOME_TAIGA = 4; // 亜寒帯針葉樹林（タイガ）
+export const BIOME_COLD_DESERT = 5; // 寒冷砂漠（ゴビ・パタゴニア型）
+export const BIOME_HOT_DESERT = 6; // 亜熱帯・熱帯砂漠（サハラ・アラビア型）
+export const BIOME_STEPPE = 7; // 温帯草原・ステップ
+export const BIOME_SAVANNA = 8; // サバンナ・熱帯疎林
+export const BIOME_TEMPERATE_FOREST = 9; // 温帯落葉・混合林
+export const BIOME_MEDITERRANEAN = 10; // 地中海性・常緑硬葉樹林
+export const BIOME_TEMPERATE_RAINFOREST = 11; // 温帯雨林
+export const BIOME_TROPICAL_SEASONAL = 12; // 熱帯季節林（モンスーン林）
+export const BIOME_TROPICAL_RAINFOREST = 13; // 熱帯雨林
+
+export const KOPPEN_OCEAN = 0;
+export const KOPPEN_AF = 1;
+export const KOPPEN_AM = 2;
+export const KOPPEN_AW = 3;
+export const KOPPEN_BWH = 4;
+export const KOPPEN_BWK = 5;
+export const KOPPEN_BSH = 6;
+export const KOPPEN_BSK = 7;
+export const KOPPEN_CFA = 8;
+export const KOPPEN_CFB = 9;
+export const KOPPEN_CS = 10;
+export const KOPPEN_DFB = 11;
+export const KOPPEN_DFC = 12;
+export const KOPPEN_ET = 13;
+export const KOPPEN_EF = 14;
+
 export interface TectonicsParams {
   seed: string;
   /** 正二十面体の細分割レベル (5=10,242頂点, 6=40,962頂点) */
@@ -75,6 +106,10 @@ export interface WorldStats {
   lakeLandRatio: number;
   majorRiverSegments: number;
   maxRiverFluxM3s: number;
+  forestLandRatio: number;
+  grasslandLandRatio: number;
+  desertLandRatio: number;
+  iceTundraLandRatio: number;
   generationTimeMs: number;
 }
 
@@ -138,6 +173,10 @@ export interface WorldTectonicsData {
   waterBodyType: Uint8Array;
   /** 河川セグメント配列: 5要素1組 [lon0, lat0, lon1, lat1, fluxM3s] */
   riverSegments: Float32Array;
+  /** 植生バイオーム ID (BIOME_* 定数) */
+  biomeId: Uint8Array;
+  /** ケッペン気候区分 ID (KOPPEN_* 定数) */
+  koppenId: Uint8Array;
   /** プレート一覧 */
   plates: PlateInfo[];
   /** 生成結果の統計情報 */

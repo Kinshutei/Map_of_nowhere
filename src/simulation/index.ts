@@ -1,3 +1,4 @@
+import { classifyBiomes } from "./biome";
 import { generateClimate } from "./climate";
 import { simulateHydrologyAndErosion } from "./hydrology";
 import { createIcosphereMesh } from "./icosphere";
@@ -9,6 +10,7 @@ export { createIcosphereMesh } from "./icosphere";
 export { generateTectonics } from "./tectonics";
 export { generateClimate } from "./climate";
 export { simulateHydrologyAndErosion } from "./hydrology";
+export { classifyBiomes, BIOME_LABELS, KOPPEN_LABELS } from "./biome";
 
 const meshCache = new Map<number, SphericalMesh>();
 
@@ -22,7 +24,7 @@ function getOrCreateMesh(subdivision: number): SphericalMesh {
 }
 
 /**
- * 指定パラメータで球面メッシュ上の地殻・標高・気候・水系ワールドを生成する。
+ * 指定パラメータで球面メッシュ上の地殻・標高・気候・水系・バイオームワールドを生成する。
  * 同一 subdivision のメッシュトポロジはキャッシュして再生成を高速化する。
  */
 export function generateWorld(
@@ -42,6 +44,17 @@ export function generateWorld(
     climate.precipitationMm,
     params.erosionIntensity,
     onProgress
+  );
+
+  onProgress?.("植生バイオームと気候区分を分類中", 0.99);
+  const biome = classifyBiomes(
+    tectonics.elevation,
+    mesh.latitudes,
+    climate.temperatureC,
+    climate.tempRangeC,
+    climate.precipitationMm,
+    hydrology.riverFluxM3s,
+    climate.windEast
   );
 
   // 侵食後の陸地標高統計（最高標高・平均陸高）を再集計して整合させる
@@ -84,6 +97,8 @@ export function generateWorld(
     riverFluxM3s: hydrology.riverFluxM3s,
     waterBodyType: hydrology.waterBodyType,
     riverSegments: hydrology.riverSegments,
+    biomeId: biome.biomeId,
+    koppenId: biome.koppenId,
     plates: tectonics.plates,
     stats: {
       ...tectonics.baseStats,
@@ -96,6 +111,10 @@ export function generateWorld(
       lakeLandRatio: hydrology.lakeLandRatio,
       majorRiverSegments: hydrology.majorRiverSegments,
       maxRiverFluxM3s: hydrology.maxRiverFluxM3s,
+      forestLandRatio: biome.forestLandRatio,
+      grasslandLandRatio: biome.grasslandLandRatio,
+      desertLandRatio: biome.desertLandRatio,
+      iceTundraLandRatio: biome.iceTundraLandRatio,
       generationTimeMs: Math.round(performance.now() - startTime),
     },
   };

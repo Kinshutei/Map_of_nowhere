@@ -1,4 +1,19 @@
 import {
+  BIOME_ALPINE,
+  BIOME_COLD_DESERT,
+  BIOME_HOT_DESERT,
+  BIOME_ICE_SHEET,
+  BIOME_LABELS,
+  BIOME_MEDITERRANEAN,
+  BIOME_OCEAN,
+  BIOME_SAVANNA,
+  BIOME_STEPPE,
+  BIOME_TAIGA,
+  BIOME_TEMPERATE_FOREST,
+  BIOME_TEMPERATE_RAINFOREST,
+  BIOME_TROPICAL_RAINFOREST,
+  BIOME_TROPICAL_SEASONAL,
+  BIOME_TUNDRA,
   BOUNDARY_CONVERGENT_COLLISION,
   BOUNDARY_CONVERGENT_SUBDUCTION_UPPER,
   BOUNDARY_CONVERGENT_TRENCH,
@@ -6,13 +21,23 @@ import {
   BOUNDARY_DIVERGENT_RIFT,
   BOUNDARY_NONE,
   BOUNDARY_TRANSFORM,
+  KOPPEN_LABELS,
   WATER_BODY_FRESHWATER_LAKE,
   WATER_BODY_NONE,
   WATER_BODY_SALT_LAKE,
   type WorldTectonicsData,
 } from "../simulation";
+import {
+  projectLonLat,
+  unprojectNormalized,
+  type MapProjection,
+} from "./projections";
+
+export type { MapProjection } from "./projections";
 
 export type MapLayer =
+  | "satellite"
+  | "biome"
   | "terrain"
   | "elevation"
   | "plates"
@@ -40,6 +65,8 @@ export interface BakedMapGrid {
   oceanTempAnomalyC: Float32Array;
   riverFluxM3s: Float32Array;
   waterBodyType: Uint8Array;
+  biomeId: Uint8Array;
+  koppenId: Uint8Array;
 }
 
 export interface PointInspection {
@@ -60,6 +87,8 @@ export interface PointInspection {
   currentLabel: string | null;
   riverFluxM3s: number;
   waterBodyLabel: string;
+  biomeLabel: string;
+  koppenLabel: string;
 }
 
 const TWO_PI = Math.PI * 2;
@@ -67,7 +96,6 @@ const HALF_PI = Math.PI * 0.5;
 
 /**
  * 球面メッシュ上のデータを正距円筒図法 (Equirectangular) の 2D ピクセル格子へ重心補間ベイクする。
- * 日付変更線 (±180°) を跨ぐ三角形もシームレスにラスタライズする。
  */
 export function bakeEquirectangularGrid(
   world: WorldTectonicsData,
@@ -90,6 +118,8 @@ export function bakeEquirectangularGrid(
   const oceanTempAnomalyC = new Float32Array(total);
   const riverFluxM3s = new Float32Array(total);
   const waterBodyType = new Uint8Array(total);
+  const biomeId = new Uint8Array(total);
+  const koppenId = new Uint8Array(total);
   const filled = new Uint8Array(total);
 
   const {
@@ -112,6 +142,8 @@ export function bakeEquirectangularGrid(
     oceanTempAnomalyC: vOceanAnom,
     riverFluxM3s: vFlux,
     waterBodyType: vWaterBody,
+    biomeId: vBiome,
+    koppenId: vKoppen,
   } = world;
 
   const lonToX = (lon: number) => ((lon + Math.PI) / TWO_PI) * width;
@@ -175,12 +207,13 @@ export function bakeEquirectangularGrid(
           oceanTempAnomalyC[idx] = w0 * oa0 + w1 * oa1 + w2 * oa2;
           riverFluxM3s[idx] = w0 * rf0 + w1 * rf1 + w2 * rf2;
 
-          // 離散属性（プレートID・地殻・境界・水域）は重心重みが最大の頂点を採用
           const dom = w0 >= w1 && w0 >= w2 ? i0 : w1 >= w2 ? i1 : i2;
           plateId[idx] = vPlate[dom];
           crustType[idx] = vCrust[dom];
           boundaryType[idx] = vBound[dom];
           waterBodyType[idx] = vWaterBody[dom];
+          biomeId[idx] = vBiome[dom];
+          koppenId[idx] = vKoppen[dom];
         }
       }
     }
@@ -199,7 +232,6 @@ export function bakeEquirectangularGrid(
     const lat1 = latitudes[i1];
     const lat2 = latitudes[i2];
 
-    // 極点直近の三角形による経度ワープを安定化
     const maxAbsLat = Math.max(Math.abs(lat0), Math.abs(lat1), Math.abs(lat2));
     if (maxAbsLat > HALF_PI - 0.002) {
       if (Math.abs(lat0) > HALF_PI - 0.002) lon0 = (lon1 + lon2) * 0.5;
@@ -207,7 +239,6 @@ export function bakeEquirectangularGrid(
       if (Math.abs(lat2) > HALF_PI - 0.002) lon2 = (lon0 + lon1) * 0.5;
     }
 
-    // 日付変更線 (±PI) 跨ぎの unwrap
     const minLon = Math.min(lon0, lon1, lon2);
     const maxLon = Math.max(lon0, lon1, lon2);
     const wrapsSeam = maxLon - minLon > Math.PI;
@@ -230,7 +261,6 @@ export function bakeEquirectangularGrid(
     }
   }
 
-  // 極・シーム境界でごく稀に残る未塗りピクセルを隣接ピクセルで補完
   for (let py = 0; py < height; py++) {
     for (let px = 0; px < width; px++) {
       const idx = py * width + px;
@@ -259,6 +289,8 @@ export function bakeEquirectangularGrid(
         oceanTempAnomalyC[idx] = oceanTempAnomalyC[srcIdx];
         riverFluxM3s[idx] = riverFluxM3s[srcIdx];
         waterBodyType[idx] = waterBodyType[srcIdx];
+        biomeId[idx] = biomeId[srcIdx];
+        koppenId[idx] = koppenId[srcIdx];
         filled[idx] = 1;
       }
     }
@@ -282,11 +314,14 @@ export function bakeEquirectangularGrid(
     oceanTempAnomalyC,
     riverFluxM3s,
     waterBodyType,
+    biomeId,
+    koppenId,
   };
 }
 
 /**
- * ベイク済みグリッドを指定レイヤーで Canvas に描画する
+ * 指定レイヤー・指定図法で Canvas に描画する。
+ * 3D 地球儀テクスチャ用には常に projection = "equirectangular" で描画する。
  */
 export function renderMapToCanvas(
   canvas: HTMLCanvasElement,
@@ -294,22 +329,10 @@ export function renderMapToCanvas(
   grid: BakedMapGrid,
   layer: MapLayer,
   showGraticule: boolean,
-  showHydrology = true
+  showHydrology = true,
+  projection: MapProjection = "equirectangular"
 ): void {
-  const {
-    width,
-    height,
-    elevation,
-    plateId,
-    crustType,
-    boundaryType,
-    temperatureC,
-    precipitationMm,
-    oceanTempAnomalyC,
-    riverFluxM3s,
-    waterBodyType,
-  } = grid;
-
+  const { width, height } = grid;
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
@@ -318,13 +341,167 @@ export function renderMapToCanvas(
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
 
-  const img = ctx.createImageData(width, height);
-  const data = img.data;
+  // 1. まず正距円筒のベースピクセル RGBA バッファを生成
+  const equirectRgba = renderBaseEquirectPixels(world, grid, layer, showHydrology);
+
+  // 2. 選択された 2D 図法へピクセルを投影
+  const outImg = ctx.createImageData(width, height);
+  if (projection === "equirectangular") {
+    outImg.data.set(equirectRgba);
+  } else {
+    const out = outImg.data;
+    for (let py = 0; py < height; py++) {
+      const normY = (py + 0.5) / height;
+      const rowOff = py * width;
+      for (let px = 0; px < width; px++) {
+        const normX = (px + 0.5) / width;
+        const pos = unprojectNormalized(normX, normY, projection);
+        const o = (rowOff + px) * 4;
+        if (!pos) {
+          out[o] = 4;
+          out[o + 1] = 8;
+          out[o + 2] = 17;
+          out[o + 3] = 255;
+          continue;
+        }
+        const fx = ((pos.lon + Math.PI) / TWO_PI) * (width - 1);
+        const fy = ((HALF_PI - pos.lat) / Math.PI) * (height - 1);
+        const sx = Math.max(0, Math.min(width - 1, Math.round(fx)));
+        const sy = Math.max(0, Math.min(height - 1, Math.round(fy)));
+        const srcO = (sy * width + sx) * 4;
+        out[o] = equirectRgba[srcO];
+        out[o + 1] = equirectRgba[srcO + 1];
+        out[o + 2] = equirectRgba[srcO + 2];
+        out[o + 3] = 255;
+      }
+    }
+  }
+
+  ctx.putImageData(outImg, 0, 0);
+
+  // 3. 擬円筒・楕円図法の美しい外周枠線
+  if (projection !== "equirectangular") {
+    drawProjectionOutline(ctx, projection, width, height);
+  }
+
+  // 4. ベクター重ね描き（河川・グリッド・矢印を図法の曲線に沿って鮮明描画）
+  if (
+    layer === "hydrology" ||
+    ((layer === "terrain" || layer === "satellite" || layer === "biome") && showHydrology)
+  ) {
+    drawRiverNetwork(ctx, world, width, height, layer === "hydrology", projection);
+  }
+
+  if (showGraticule) {
+    drawGraticule(ctx, width, height, projection);
+  }
+
+  if (layer === "plates") {
+    drawPlateVelocityArrows(ctx, world, width, height, projection);
+  } else if (layer === "currents") {
+    drawWindAndCurrentArrows(ctx, grid, width, height, projection);
+  }
+}
+
+/**
+ * 任意の 2D 図法キャンバス上の正規化座標から地点インスペクタ情報を返す。
+ * 楕円・擬円筒の外側をクリック／ホバーした場合は null を返す。
+ */
+export function inspectMapPoint(
+  world: WorldTectonicsData,
+  grid: BakedMapGrid,
+  normX: number,
+  normY: number,
+  projection: MapProjection = "equirectangular"
+): PointInspection | null {
+  const geo = unprojectNormalized(normX, normY, projection);
+  if (!geo) return null;
+
+  const eqNormX = (geo.lon + Math.PI) / TWO_PI;
+  const eqNormY = (HALF_PI - geo.lat) / Math.PI;
+  const px = Math.max(0, Math.min(grid.width - 1, Math.floor(eqNormX * grid.width)));
+  const py = Math.max(0, Math.min(grid.height - 1, Math.floor(eqNormY * grid.height)));
+  const idx = py * grid.width + px;
+
+  const lonDeg = (geo.lon * 180) / Math.PI;
+  const latDeg = (geo.lat * 180) / Math.PI;
+  const elevationMeters = Math.round(grid.elevation[idx]);
+  const pid = grid.plateId[idx];
+  const plate = world.plates[pid];
+  const isCont = grid.crustType[idx] === 1;
+  const bType = grid.boundaryType[idx];
+
+  const temperatureC = Math.round(grid.temperatureC[idx] * 10) / 10;
+  const tempRangeC = Math.round(grid.tempRangeC[idx]);
+  const precipitationMm = Math.round(grid.precipitationMm[idx]);
+  const windLabel = formatWindLabel(grid.windEast[idx], grid.windNorth[idx]);
+  const currentLabel =
+    elevationMeters < 0
+      ? formatCurrentLabel(
+          grid.currentEast[idx],
+          grid.currentNorth[idx],
+          grid.oceanTempAnomalyC[idx]
+        )
+      : null;
+
+  const riverFluxM3s = elevationMeters >= 0 ? Math.round(grid.riverFluxM3s[idx]) : 0;
+  const wb = elevationMeters >= 0 ? grid.waterBodyType[idx] : WATER_BODY_NONE;
+  const waterBodyLabel = formatWaterBodyLabel(elevationMeters, wb, riverFluxM3s);
+  const bId = elevationMeters >= 0 ? grid.biomeId[idx] : BIOME_OCEAN;
+  const kId = elevationMeters >= 0 ? grid.koppenId[idx] : 0;
+
+  return {
+    latDeg,
+    lonDeg,
+    elevationMeters,
+    plateId: pid,
+    plateCode: plate?.scale === "micro" ? `M${pid + 1}` : `P${pid + 1}`,
+    plateScaleLabel: plate?.scale === "micro" ? "小規模" : "主要",
+    plateCrustLabel: plate?.crustType === "continental" ? "大陸性プレート" : "海洋性プレート",
+    localCrustLabel: isCont ? "大陸地殻" : "海洋地殻",
+    boundaryLabel: formatBoundaryLabel(bType),
+    landformLabel: classifyLandform(elevationMeters, isCont, bType),
+    temperatureC,
+    tempRangeC,
+    precipitationMm,
+    windLabel,
+    currentLabel,
+    riverFluxM3s,
+    waterBodyLabel,
+    biomeLabel: BIOME_LABELS[bId] ?? "不明",
+    koppenLabel: KOPPEN_LABELS[kId] ?? "不明",
+  };
+}
+
+function renderBaseEquirectPixels(
+  world: WorldTectonicsData,
+  grid: BakedMapGrid,
+  layer: MapLayer,
+  showHydrology: boolean
+): Uint8ClampedArray {
+  const {
+    width,
+    height,
+    elevation,
+    plateId,
+    crustType,
+    boundaryType,
+    temperatureC,
+    tempRangeC,
+    precipitationMm,
+    oceanTempAnomalyC,
+    riverFluxM3s,
+    waterBodyType,
+    biomeId,
+  } = grid;
+
+  const data = new Uint8ClampedArray(width * height * 4);
 
   for (let py = 0; py < height; py++) {
     const row = py * width;
     const pyUp = Math.max(0, py - 1) * width;
     const pyDown = Math.min(height - 1, py + 1) * width;
+    const absLatDeg = Math.abs(90 - ((py + 0.5) / height) * 180);
 
     for (let px = 0; px < width; px++) {
       const idx = row + px;
@@ -340,9 +517,10 @@ export function renderMapToCanvas(
       const nz = 1;
       const invN = 1 / Math.hypot(nx, ny, nz);
       const light = (-0.56 * nx - 0.56 * ny + 0.61 * nz) * invN;
-      const shade = h >= 0
-        ? 0.72 + 0.44 * Math.max(0, Math.min(1, light))
-        : 0.93 + 0.11 * Math.max(0, Math.min(1, light));
+      const shade =
+        h >= 0
+          ? 0.72 + 0.44 * Math.max(0, Math.min(1, light))
+          : 0.93 + 0.11 * Math.max(0, Math.min(1, light));
 
       const isCoast =
         h >= 0 &&
@@ -355,7 +533,75 @@ export function renderMapToCanvas(
       let g = 0;
       let b = 0;
 
-      if (layer === "terrain") {
+      if (layer === "satellite") {
+        if (h < 0) {
+          const lonRad = ((px + 0.5) / width) * TWO_PI - Math.PI;
+          [r, g, b] = satelliteOceanColor(
+            h,
+            absLatDeg,
+            lonRad,
+            temperatureC[idx],
+            oceanTempAnomalyC[idx]
+          );
+          r *= shade;
+          g *= shade;
+          b *= shade;
+        } else {
+          const wb = showHydrology ? waterBodyType[idx] : WATER_BODY_NONE;
+          if (wb === WATER_BODY_FRESHWATER_LAKE) {
+            r = 38;
+            g = 116;
+            b = 178;
+          } else if (wb === WATER_BODY_SALT_LAKE) {
+            r = 104;
+            g = 176;
+            b = 184;
+          } else {
+            [r, g, b] = satelliteLandColor(
+              h,
+              absLatDeg,
+              temperatureC[idx],
+              tempRangeC[idx],
+              precipitationMm[idx],
+              riverFluxM3s[idx]
+            );
+            r *= shade;
+            g *= shade;
+            b *= shade;
+            if (isCoast) {
+              r = r * 0.78 + 14;
+              g = g * 0.78 + 20;
+              b = b * 0.78 + 28;
+            }
+          }
+        }
+      } else if (layer === "biome") {
+        if (h < 0) {
+          [r, g, b] = [16, 36, 68];
+        } else {
+          const wb = showHydrology ? waterBodyType[idx] : WATER_BODY_NONE;
+          if (wb === WATER_BODY_FRESHWATER_LAKE) {
+            r = 46;
+            g = 136;
+            b = 204;
+          } else if (wb === WATER_BODY_SALT_LAKE) {
+            r = 114;
+            g = 188;
+            b = 194;
+          } else {
+            [r, g, b] = discreteBiomeColor(biomeId[idx]);
+            const mod = 0.84 + 0.24 * Math.max(0, Math.min(1, light));
+            r *= mod;
+            g *= mod;
+            b *= mod;
+            if (isCoast) {
+              r *= 0.62;
+              g *= 0.62;
+              b *= 0.62;
+            }
+          }
+        }
+      } else if (layer === "terrain") {
         const wb = h >= 0 && showHydrology ? waterBodyType[idx] : WATER_BODY_NONE;
         if (wb === WATER_BODY_FRESHWATER_LAKE) {
           r = 46;
@@ -392,7 +638,6 @@ export function renderMapToCanvas(
             g = 214;
             b = 208;
           } else {
-            // 陸地は流域流量の対数ヒートマップ + 暗め地形陰影
             const fluxT = Math.max(0, Math.min(1, Math.log10(1 + riverFluxM3s[idx]) / 4.2));
             const base = lerpRgb([36, 44, 54], [38, 108, 152], fluxT);
             r = base[0] * (0.76 + 0.34 * Math.max(0, Math.min(1, light)));
@@ -458,7 +703,6 @@ export function renderMapToCanvas(
         r *= mod;
         g *= mod;
         b *= mod;
-        // 0°C 等温線を薄く強調
         if (Math.abs(temp) < 0.45) {
           r = r * 0.55 + 115;
           g = g * 0.55 + 115;
@@ -473,9 +717,9 @@ export function renderMapToCanvas(
         const mm = precipitationMm[idx];
         if (h >= 0) {
           [r, g, b] = precipitationLandColor(mm);
-          r *= 0.82 + 0.30 * Math.max(0, Math.min(1, light));
-          g *= 0.82 + 0.30 * Math.max(0, Math.min(1, light));
-          b *= 0.82 + 0.30 * Math.max(0, Math.min(1, light));
+          r *= 0.82 + 0.3 * Math.max(0, Math.min(1, light));
+          g *= 0.82 + 0.3 * Math.max(0, Math.min(1, light));
+          b *= 0.82 + 0.3 * Math.max(0, Math.min(1, light));
           if (isCoast) {
             r *= 0.55;
             g *= 0.55;
@@ -489,7 +733,6 @@ export function renderMapToCanvas(
         }
       } else if (layer === "currents") {
         if (h >= 0) {
-          // 陸地は風矢印が見やすい落ち着いたダーク地形陰影
           const elevT = Math.max(0, Math.min(1, h / 5500));
           r = (48 + 78 * elevT) * shade;
           g = (56 + 68 * elevT) * shade;
@@ -500,7 +743,6 @@ export function renderMapToCanvas(
             b = 168;
           }
         } else {
-          // 海洋は暖流(+)を赤橙、寒流(-)を青シアンで可視化
           [r, g, b] = oceanCurrentAnomalyColor(oceanTempAnomalyC[idx]);
           r *= 0.88 + 0.16 * shade;
           g *= 0.88 + 0.16 * shade;
@@ -516,86 +758,47 @@ export function renderMapToCanvas(
     }
   }
 
-  ctx.putImageData(img, 0, 0);
-
-  if (layer === "hydrology" || (layer === "terrain" && showHydrology)) {
-    drawRiverNetwork(ctx, world, width, height, layer === "hydrology");
-  }
-
-  if (showGraticule) {
-    drawGraticule(ctx, width, height);
-  }
-
-  if (layer === "plates") {
-    drawPlateVelocityArrows(ctx, world, width, height);
-  } else if (layer === "currents") {
-    drawWindAndCurrentArrows(ctx, grid, width, height);
-  }
+  return data;
 }
 
-export function inspectMapPoint(
-  world: WorldTectonicsData,
-  grid: BakedMapGrid,
-  normX: number,
-  normY: number
-): PointInspection {
-  const px = Math.max(0, Math.min(grid.width - 1, Math.floor(normX * grid.width)));
-  const py = Math.max(0, Math.min(grid.height - 1, Math.floor(normY * grid.height)));
-  const idx = py * grid.width + px;
+/** 擬円筒・楕円図法の外周輪郭を滑らかに描く */
+function drawProjectionOutline(
+  ctx: CanvasRenderingContext2D,
+  projection: MapProjection,
+  width: number,
+  height: number
+): void {
+  ctx.save();
+  ctx.strokeStyle = "rgba(130, 166, 218, 0.42)";
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
 
-  const lonDeg = normX * 360 - 180;
-  const latDeg = 90 - normY * 180;
-  const elevationMeters = Math.round(grid.elevation[idx]);
-  const pid = grid.plateId[idx];
-  const plate = world.plates[pid];
-  const isCont = grid.crustType[idx] === 1;
-  const bType = grid.boundaryType[idx];
-
-  const temperatureC = Math.round(grid.temperatureC[idx] * 10) / 10;
-  const tempRangeC = Math.round(grid.tempRangeC[idx]);
-  const precipitationMm = Math.round(grid.precipitationMm[idx]);
-  const windLabel = formatWindLabel(grid.windEast[idx], grid.windNorth[idx]);
-  const currentLabel =
-    elevationMeters < 0
-      ? formatCurrentLabel(
-          grid.currentEast[idx],
-          grid.currentNorth[idx],
-          grid.oceanTempAnomalyC[idx]
-        )
-      : null;
-
-  const riverFluxM3s = elevationMeters >= 0 ? Math.round(grid.riverFluxM3s[idx]) : 0;
-  const wb = elevationMeters >= 0 ? grid.waterBodyType[idx] : WATER_BODY_NONE;
-  const waterBodyLabel = formatWaterBodyLabel(elevationMeters, wb, riverFluxM3s);
-
-  return {
-    latDeg,
-    lonDeg,
-    elevationMeters,
-    plateId: pid,
-    plateCode: plate?.scale === "micro" ? `M${pid + 1}` : `P${pid + 1}`,
-    plateScaleLabel: plate?.scale === "micro" ? "小規模" : "主要",
-    plateCrustLabel: plate?.crustType === "continental" ? "大陸性プレート" : "海洋性プレート",
-    localCrustLabel: isCont ? "大陸地殻" : "海洋地殻",
-    boundaryLabel: formatBoundaryLabel(bType),
-    landformLabel: classifyLandform(elevationMeters, isCont, bType),
-    temperatureC,
-    tempRangeC,
-    precipitationMm,
-    windLabel,
-    currentLabel,
-    riverFluxM3s,
-    waterBodyLabel,
-  };
+  const steps = 90;
+  // 左縁 (lon = -PI, lat = +PI/2 -> -PI/2)
+  for (let s = 0; s <= steps; s++) {
+    const lat = HALF_PI - (s / steps) * Math.PI;
+    const [x, y] = projectLonLat(-Math.PI, lat, projection, width, height);
+    if (s === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  // 右縁 (lon = +PI, lat = -PI/2 -> +PI/2)
+  for (let s = 0; s <= steps; s++) {
+    const lat = -HALF_PI + (s / steps) * Math.PI;
+    const [x, y] = projectLonLat(Math.PI, lat, projection, width, height);
+    ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.stroke();
+  ctx.restore();
 }
 
-/** 河川セグメントを流量に応じた太さで描画（日付変更線跨ぎ対応） */
 function drawRiverNetwork(
   ctx: CanvasRenderingContext2D,
   world: WorldTectonicsData,
   width: number,
   height: number,
-  highlightMode: boolean
+  highlightMode: boolean,
+  projection: MapProjection
 ): void {
   const segs = world.riverSegments;
   if (!segs || segs.length === 0) return;
@@ -604,15 +807,16 @@ function drawRiverNetwork(
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
 
-  const lonToX = (lon: number) => ((lon + Math.PI) / TWO_PI) * width;
-  const latToY = (lat: number) => ((HALF_PI - lat) / Math.PI) * height;
-
   for (let i = 0; i < segs.length; i += 5) {
-    let lon0 = segs[i];
+    const lon0 = segs[i];
     const lat0 = segs[i + 1];
-    let lon1 = segs[i + 2];
+    const lon1 = segs[i + 2];
     const lat1 = segs[i + 3];
     const flux = segs[i + 4];
+
+    // 日付変更線跨ぎは擬円筒・楕円では左右端に飛ぶためスキップ（正距円筒のみラップ描画）
+    const wraps = Math.abs(lon1 - lon0) > Math.PI;
+    if (wraps && projection !== "equirectangular") continue;
 
     const logFactor = Math.max(0, Math.log10(Math.max(400, flux) / 400));
     const lineWidth = Math.min(3.8, (highlightMode ? 1.0 : 0.75) + logFactor * 0.95);
@@ -623,70 +827,67 @@ function drawRiverNetwork(
       ? `rgba(88, 206, 255, ${alpha.toFixed(2)})`
       : `rgba(38, 122, 198, ${alpha.toFixed(2)})`;
 
-    const wraps = Math.abs(lon1 - lon0) > Math.PI;
-    if (wraps) {
-      if (lon0 < 0) lon0 += TWO_PI;
-      if (lon1 < 0) lon1 += TWO_PI;
-    }
-
-    const x0 = lonToX(lon0);
-    const y0 = latToY(lat0);
-    const x1 = lonToX(lon1);
-    const y1 = latToY(lat1);
-
-    ctx.beginPath();
-    ctx.moveTo(x0, y0);
-    ctx.lineTo(x1, y1);
-    ctx.stroke();
-
-    if (wraps) {
+    if (wraps && projection === "equirectangular") {
+      const l0 = lon0 < 0 ? lon0 + TWO_PI : lon0;
+      const l1 = lon1 < 0 ? lon1 + TWO_PI : lon1;
+      const x0 = ((l0 + Math.PI) / TWO_PI) * width;
+      const y0 = ((HALF_PI - lat0) / Math.PI) * height;
+      const x1 = ((l1 + Math.PI) / TWO_PI) * width;
+      const y1 = ((HALF_PI - lat1) / Math.PI) * height;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
       ctx.beginPath();
       ctx.moveTo(x0 - width, y0);
       ctx.lineTo(x1 - width, y1);
       ctx.stroke();
+      continue;
     }
+
+    const [x0, y0] = projectLonLat(lon0, lat0, projection, width, height);
+    const [x1, y1] = projectLonLat(lon1, lat1, projection, width, height);
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
   }
 
   ctx.restore();
 }
 
-function formatWaterBodyLabel(
-  elevationMeters: number,
-  waterBodyType: number,
-  riverFluxM3s: number
-): string {
-  if (elevationMeters < 0) return "海洋";
-  if (waterBodyType === WATER_BODY_FRESHWATER_LAKE) return "淡水湖";
-  if (waterBodyType === WATER_BODY_SALT_LAKE) return "塩湖・内陸湖";
-  if (riverFluxM3s >= 10000) return "大河流域";
-  if (riverFluxM3s >= 1500) return "主要河川流域";
-  if (riverFluxM3s >= 450) return "支流・小河川";
-  return "一般陸地（分水嶺・斜面）";
-}
-
 function drawGraticule(
   ctx: CanvasRenderingContext2D,
   width: number,
-  height: number
+  height: number,
+  projection: MapProjection
 ): void {
   ctx.save();
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
   ctx.lineWidth = 1;
 
-  for (let lon = -150; lon <= 150; lon += 30) {
-    const x = ((lon + 180) / 360) * width;
+  // 経線 (30°刻み、曲線で投影)
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+  for (let lonDeg = -150; lonDeg <= 150; lonDeg += 30) {
+    const lon = (lonDeg * Math.PI) / 180;
     ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, height);
+    for (let latDeg = -90; latDeg <= 90; latDeg += 5) {
+      const [x, y] = projectLonLat(lon, (latDeg * Math.PI) / 180, projection, width, height);
+      if (latDeg === -90) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
     ctx.stroke();
   }
 
-  for (let lat = -60; lat <= 60; lat += 30) {
-    const y = ((90 - lat) / 180) * height;
-    ctx.strokeStyle = lat === 0 ? "rgba(255, 232, 160, 0.35)" : "rgba(255, 255, 255, 0.16)";
+  // 緯線 (30°刻み、赤道はやや明確に)
+  for (let latDeg = -60; latDeg <= 60; latDeg += 30) {
+    const lat = (latDeg * Math.PI) / 180;
+    ctx.strokeStyle = latDeg === 0 ? "rgba(255, 232, 160, 0.35)" : "rgba(255, 255, 255, 0.16)";
     ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(width, y);
+    for (let lonDeg = -180; lonDeg <= 180; lonDeg += 6) {
+      const [x, y] = projectLonLat((lonDeg * Math.PI) / 180, lat, projection, width, height);
+      if (lonDeg === -180) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
     ctx.stroke();
   }
 
@@ -697,17 +898,14 @@ function drawPlateVelocityArrows(
   ctx: CanvasRenderingContext2D,
   world: WorldTectonicsData,
   width: number,
-  height: number
+  height: number,
+  projection: MapProjection
 ): void {
   ctx.save();
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
-  ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
-  ctx.lineWidth = 2;
 
   for (const plate of world.plates) {
     if (plate.vertexCount === 0) continue;
     const isMicro = plate.scale === "micro";
-    // 極小マイクロプレートは矢印の過密を避けてスキップ
     if (isMicro && plate.vertexCount < 90) continue;
 
     const [rx, ry, rz] = plate.center;
@@ -732,8 +930,7 @@ function drawPlateVelocityArrows(
     const mag = Math.hypot(vEast, vNorth);
     if (mag < 0.05) continue;
 
-    const x = ((lon + Math.PI) / TWO_PI) * width;
-    const y = ((HALF_PI - lat) / Math.PI) * height;
+    const [x, y] = projectLonLat(lon, lat, projection, width, height);
 
     if (isMicro) {
       ctx.strokeStyle = "rgba(255, 255, 255, 0.58)";
@@ -757,27 +954,26 @@ function drawPlateVelocityArrows(
   ctx.restore();
 }
 
-/** 海洋上に海流ベクトル、陸地上に卓越風ベクトルを等間隔で描画 */
 function drawWindAndCurrentArrows(
   ctx: CanvasRenderingContext2D,
   grid: BakedMapGrid,
   width: number,
-  height: number
+  height: number,
+  projection: MapProjection
 ): void {
-  const stepX = 36;
-  const stepY = 30;
   ctx.save();
 
-  for (let py = Math.floor(stepY * 0.6); py < height - 12; py += stepY) {
-    // 極直近は横方向の矢印が密集するため少し間引く
-    const latNorm = Math.abs((py / height) * 2 - 1);
-    if (latNorm > 0.88) continue;
+  for (let latDeg = -75; latDeg <= 75; latDeg += 10) {
+    const lat = (latDeg * Math.PI) / 180;
+    const lonStep = Math.abs(latDeg) >= 65 ? 20 : 12;
+    for (let lonDeg = -174; lonDeg <= 174; lonDeg += lonStep) {
+      const lon = (lonDeg * Math.PI) / 180;
+      const gx = Math.max(0, Math.min(width - 1, Math.floor(((lon + Math.PI) / TWO_PI) * width)));
+      const gy = Math.max(0, Math.min(height - 1, Math.floor(((HALF_PI - lat) / Math.PI) * height)));
+      const idx = gy * width + gx;
+      const [px, py] = projectLonLat(lon, lat, projection, width, height);
 
-    for (let px = Math.floor(stepX * 0.5); px < width - 10; px += stepX) {
-      const idx = py * width + px;
-      const isOcean = grid.elevation[idx] < 0;
-
-      if (isOcean) {
+      if (grid.elevation[idx] < 0) {
         const ce = grid.currentEast[idx];
         const cn = grid.currentNorth[idx];
         const mag = Math.hypot(ce, cn);
@@ -833,6 +1029,128 @@ function drawArrow(
   ctx.lineTo(ex - headSize * Math.cos(angle + 0.52), ey - headSize * Math.sin(angle + 0.52));
   ctx.closePath();
   ctx.fill();
+}
+
+/** 衛星ビューの海洋色（深海〜大陸棚 + 極域の自然な通年海氷） */
+function satelliteOceanColor(
+  h: number,
+  absLatDeg: number,
+  lonRad: number,
+  tempC: number,
+  oceanAnomC: number
+): [number, number, number] {
+  let base: [number, number, number];
+  if (h < -4000) base = lerpRgb([9, 24, 58], [16, 44, 92], (h + 9000) / 5000);
+  else if (h < -600) base = lerpRgb([16, 44, 92], [28, 78, 134], (h + 4000) / 3400);
+  else base = lerpRgb([28, 78, 134], [62, 146, 178], (h + 600) / 600);
+
+  // 極域の通年海氷（暖流の影響や経度方向の自然な揺らぎを織り込んで水平一直線を防ぐ）
+  if (tempC < -1.45 && absLatDeg > 70) {
+    const wave =
+      Math.sin(lonRad * 3 + 0.7) * 1.9 +
+      Math.cos(lonRad * 7 - 1.1) * 1.1 +
+      Math.sin(lonRad * 13) * 0.6;
+    const iceEdgeLat = 78.5 + oceanAnomC * 1.4 + wave;
+    const iceT = Math.max(0, Math.min(0.86, (absLatDeg - iceEdgeLat) / 5.5));
+    if (iceT > 0) {
+      base = lerpRgb(base, [218, 232, 244], iceT);
+    }
+  }
+  return base;
+}
+
+/**
+ * 衛星ビューの連続植生カラー（砂漠 -> ステップ/サバンナ -> 森林 -> タイガ -> ツンドラ -> 雪氷）
+ */
+function satelliteLandColor(
+  h: number,
+  absLatDeg: number,
+  tMean: number,
+  tRange: number,
+  precipMm: number,
+  riverFlux: number
+): [number, number, number] {
+  const tWarm = tMean + tRange * 0.5;
+  const riverBonus =
+    riverFlux > 1800 ? Math.min(260, Math.log10(riverFlux / 1200) * 190) : 0;
+  const effP = precipMm + riverBonus;
+
+  // 1. 乾燥指数 (0=極乾燥砂漠, 1=極湿潤雨林)
+  const aridRef = Math.max(120, 20 * Math.max(0, tMean) + 140);
+  const moisture = Math.max(0, Math.min(1, effP / (aridRef * 2.4)));
+
+  // 2. 温暖度に応じた乾燥色・湿潤色
+  const warmT = Math.max(0, Math.min(1, (tMean + 6) / 30));
+  const desertCol = lerpRgb([166, 152, 128], [212, 184, 132], warmT);
+  const steppeCol = lerpRgb([138, 148, 98], [164, 168, 88], warmT);
+  const forestCol = lerpRgb([46, 82, 62], [32, 86, 44], warmT);
+  const rainCol = lerpRgb([36, 92, 68], [22, 74, 38], warmT);
+
+  let col: [number, number, number];
+  if (moisture < 0.28) {
+    col = lerpRgb(desertCol, steppeCol, moisture / 0.28);
+  } else if (moisture < 0.65) {
+    col = lerpRgb(steppeCol, forestCol, (moisture - 0.28) / 0.37);
+  } else {
+    col = lerpRgb(forestCol, rainCol, (moisture - 0.65) / 0.35);
+  }
+
+  // 3. 高山帯の岩肌・疎植生（標高 2200m 以上）
+  if (h > 2100) {
+    const rockT = Math.max(0, Math.min(0.75, (h - 2100) / 2400));
+    col = lerpRgb(col, [132, 122, 112], rockT);
+  }
+
+  // 4. ツンドラ遷移 (最暖月 1°C〜10°C)
+  if (tWarm < 10.5) {
+    const tundraT = Math.max(0, Math.min(1, (10.5 - tWarm) / 8.5));
+    col = lerpRgb(col, [122, 128, 108], tundraT * 0.85);
+  }
+
+  // 5. 極氷床・高山雪線以上の万年雪
+  const snowlineM = 5100 - 4300 * Math.pow(Math.sin((absLatDeg * Math.PI) / 180), 1.45);
+  const iceFromTemp = Math.max(0, Math.min(1, (1.2 - tWarm) / 3.8));
+  const iceFromAlt = Math.max(0, Math.min(1, (h - (snowlineM - 250)) / 900));
+  const snowT = Math.max(iceFromTemp, iceFromAlt);
+  if (snowT > 0) {
+    col = lerpRgb(col, [238, 244, 250], snowT);
+  }
+
+  return col;
+}
+
+function discreteBiomeColor(b: number): [number, number, number] {
+  switch (b) {
+    case BIOME_ICE_SHEET:
+      return [234, 242, 250];
+    case BIOME_TUNDRA:
+      return [148, 164, 152];
+    case BIOME_ALPINE:
+      return [148, 138, 146];
+    case BIOME_TAIGA:
+      return [52, 104, 86];
+    case BIOME_COLD_DESERT:
+      return [196, 178, 146];
+    case BIOME_HOT_DESERT:
+      return [230, 194, 118];
+    case BIOME_STEPPE:
+      return [184, 192, 108];
+    case BIOME_SAVANNA:
+      return [154, 186, 86];
+    case BIOME_TEMPERATE_FOREST:
+      return [76, 148, 84];
+    case BIOME_MEDITERRANEAN:
+      return [128, 158, 76];
+    case BIOME_TEMPERATE_RAINFOREST:
+      return [38, 132, 112];
+    case BIOME_TROPICAL_SEASONAL:
+      return [54, 142, 62];
+    case BIOME_TROPICAL_RAINFOREST:
+      return [22, 102, 48];
+    case BIOME_OCEAN:
+    default:
+      return [16, 36, 68];
+  }
 }
 
 function terrainHypsometricColor(h: number): [number, number, number] {
@@ -909,13 +1227,11 @@ function boundaryOverlayColor(bType: number): [number, number, number] {
 function formatWindLabel(east: number, north: number): string {
   const speed = Math.hypot(east, north);
   if (speed < 0.14) return "弱風・無風帯";
-  // 風向は「吹いてくる方向」（気象学の標準表記）
   const fromEast = -east;
   const fromNorth = -north;
   const deg = ((Math.atan2(fromEast, fromNorth) * 180) / Math.PI + 360) % 360;
   const dirs = ["北", "北東", "東", "南東", "南", "南西", "西", "北西"];
-  const dirLabel = dirs[Math.round(deg / 45) % 8];
-  return `${dirLabel}の風`;
+  return `${dirs[Math.round(deg / 45) % 8]}の風`;
 }
 
 function formatCurrentLabel(east: number, north: number, anom: number): string {
@@ -923,11 +1239,23 @@ function formatCurrentLabel(east: number, north: number, anom: number): string {
   const thermal =
     anom > 1.0 ? `暖流 (+${anom.toFixed(1)}°C)` : anom < -1.0 ? `寒流 (${anom.toFixed(1)}°C)` : "中立海流";
   if (speed < 0.08) return `${thermal}・弱流`;
-  // 海流は「流れていく方向」（海洋学の標準表記）
   const deg = ((Math.atan2(east, north) * 180) / Math.PI + 360) % 360;
   const dirs = ["北", "北東", "東", "南東", "南", "南西", "西", "北西"];
-  const dirLabel = dirs[Math.round(deg / 45) % 8];
-  return `${thermal}・${dirLabel}向き`;
+  return `${thermal}・${dirs[Math.round(deg / 45) % 8]}向き`;
+}
+
+function formatWaterBodyLabel(
+  elevationMeters: number,
+  waterBodyType: number,
+  riverFluxM3s: number
+): string {
+  if (elevationMeters < 0) return "海洋";
+  if (waterBodyType === WATER_BODY_FRESHWATER_LAKE) return "淡水湖";
+  if (waterBodyType === WATER_BODY_SALT_LAKE) return "塩湖・内陸湖";
+  if (riverFluxM3s >= 10000) return "大河流域";
+  if (riverFluxM3s >= 1500) return "主要河川流域";
+  if (riverFluxM3s >= 450) return "支流・小河川";
+  return "一般陸地（分水嶺・斜面）";
 }
 
 function formatBoundaryLabel(bType: number): string {

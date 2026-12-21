@@ -71,6 +71,8 @@ workerScope.onmessage = (event: MessageEvent<WorkerGenerateRequest>) => {
       data.riverFluxM3s.buffer,
       data.waterBodyType.buffer,
       data.riverSegments.buffer,
+      data.biomeId.buffer,
+      data.koppenId.buffer,
     ];
 
     const resultMsg: WorkerResultMessage = {

@@ -10,6 +10,7 @@ import {
   renderMapToCanvas,
   type BakedMapGrid,
   type MapLayer,
+  type MapProjection,
   type PointInspection,
 } from "./renderer/mapRenderer";
 import {
@@ -30,6 +31,8 @@ const GLOBE_SIZE = 800;
 type ViewMode = "2d" | "3d";
 
 const LAYER_OPTIONS: ReadonlyArray<{ id: MapLayer; label: string }> = [
+  { id: "satellite", label: "衛星・植生" },
+  { id: "biome", label: "バイオーム" },
   { id: "terrain", label: "自然地形" },
   { id: "elevation", label: "標高分布" },
   { id: "plates", label: "プレート・運動" },
@@ -38,6 +41,12 @@ const LAYER_OPTIONS: ReadonlyArray<{ id: MapLayer; label: string }> = [
   { id: "precipitation", label: "年降水量" },
   { id: "currents", label: "風・海流" },
   { id: "hydrology", label: "水系・流域" },
+];
+
+const PROJECTION_OPTIONS: ReadonlyArray<{ id: MapProjection; label: string }> = [
+  { id: "natural-earth", label: "ナチュラルアース図法（推奨）" },
+  { id: "mollweide", label: "モルワイデ図法（正積楕円）" },
+  { id: "equirectangular", label: "正距円筒図法（長方形）" },
 ];
 
 function createRandomSeed(): string {
@@ -55,7 +64,8 @@ function wrapAngleRad(rad: number): number {
 export function App() {
   const [params, setParams] = useState<TectonicsParams>(DEFAULT_TECTONICS_PARAMS);
   const [viewMode, setViewMode] = useState<ViewMode>("2d");
-  const [layer, setLayer] = useState<MapLayer>("terrain");
+  const [projection, setProjection] = useState<MapProjection>("natural-earth");
+  const [layer, setLayer] = useState<MapLayer>("satellite");
   const [showGraticule, setShowGraticule] = useState(true);
   const [showHydrology, setShowHydrology] = useState(true);
   const [globeView, setGlobeView] = useState<GlobeViewState>(DEFAULT_GLOBE_VIEW);
@@ -73,7 +83,9 @@ export function App() {
   const requestIdRef = useRef(0);
   const mapCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const globeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const globeTexCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const globeRendererRef = useRef<GlobeRenderer | null>(null);
+  const globeViewRef = useRef<GlobeViewState>(DEFAULT_GLOBE_VIEW);
   const dragStateRef = useRef<{
     pointerId: number;
     lastX: number;
@@ -138,9 +150,14 @@ export function App() {
     };
   }, [runSimulation]);
 
-  // WebGL 3D 地球儀レンダラーを初期化
+  // WebGL 3D 地球儀レンダラーと正距円筒オフスクリーンキャンバスを初期化
   useEffect(() => {
-    if (!globeCanvasRef.current) return;
+    const texCanvas = document.createElement("canvas");
+    texCanvas.width = MAP_WIDTH;
+    texCanvas.height = MAP_HEIGHT;
+    globeTexCanvasRef.current = texCanvas;
+
+    if (!globeCanvasRef.current) return undefined;
     try {
       const renderer = new GlobeRenderer(globeCanvasRef.current);
       globeRendererRef.current = renderer;
@@ -156,32 +173,46 @@ export function App() {
     }
   }, []);
 
-  // 2D 地図キャンバスを描画し、そのまま 3D 地球儀テクスチャへ同期
+  // 2D 地図と 3D 地球儀テクスチャを描画同期（視点回転時はテクスチャ再生成しない）
   useEffect(() => {
-    if (!mapCanvasRef.current || !world || !grid) return;
-    renderMapToCanvas(
-      mapCanvasRef.current,
-      world,
-      grid,
-      layer,
-      showGraticule,
-      showHydrology
-    );
-    if (globeRendererRef.current) {
-      globeRendererRef.current.uploadTexture(mapCanvasRef.current);
-      if (viewMode === "3d") {
-        globeRendererRef.current.render(globeView);
-      }
-    }
-  }, [world, grid, layer, showGraticule, showHydrology, viewMode, globeView]);
+    if (!world || !grid) return;
 
-  // 3D 地球儀の視点変更時に再描画
+    if (viewMode === "2d") {
+      if (mapCanvasRef.current) {
+        renderMapToCanvas(
+          mapCanvasRef.current,
+          world,
+          grid,
+          layer,
+          showGraticule,
+          showHydrology,
+          projection
+        );
+      }
+    } else if (globeTexCanvasRef.current && globeRendererRef.current) {
+      // 3D 球体には常に正距円筒図法テクスチャを生成して転送
+      renderMapToCanvas(
+        globeTexCanvasRef.current,
+        world,
+        grid,
+        layer,
+        showGraticule,
+        showHydrology,
+        "equirectangular"
+      );
+      globeRendererRef.current.uploadTexture(globeTexCanvasRef.current);
+      globeRendererRef.current.render(globeViewRef.current);
+    }
+  }, [world, grid, layer, showGraticule, showHydrology, projection, viewMode]);
+
+  // 3D 地球儀の視点回転・ズーム時のみ軽量 WebGL 再描画
   useEffect(() => {
+    globeViewRef.current = globeView;
     if (viewMode !== "3d" || !globeRendererRef.current || !world) return;
     globeRendererRef.current.render(globeView);
   }, [viewMode, globeView, world]);
 
-  // 3D 地球儀のホイールズーム（ページスクロールを防止するため non-passive で登録）
+  // 3D 地球儀のホイールズーム
   useEffect(() => {
     const canvas = globeCanvasRef.current;
     if (!canvas) return;
@@ -208,12 +239,26 @@ export function App() {
     runSimulation(nextParams);
   };
 
+  const handleExportPng = () => {
+    const targetCanvas =
+      viewMode === "3d" ? globeCanvasRef.current : mapCanvasRef.current;
+    if (!targetCanvas || !world) return;
+    const safeSeed = (world.params.seed || "world").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const modeTag = viewMode === "3d" ? "3d-globe" : projection;
+    const filename = `map-of-nowhere_${safeSeed}_${layer}_${modeTag}.png`;
+
+    const link = document.createElement("a");
+    link.download = filename;
+    link.href = targetCanvas.toDataURL("image/png");
+    link.click();
+  };
+
   const handleMapMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!world || !grid || !mapCanvasRef.current) return;
     const rect = mapCanvasRef.current.getBoundingClientRect();
     const normX = (e.clientX - rect.left) / rect.width;
     const normY = (e.clientY - rect.top) / rect.height;
-    setInspection(inspectMapPoint(world, grid, normX, normY));
+    setInspection(inspectMapPoint(world, grid, normX, normY, projection));
   };
 
   const handleGlobePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -260,7 +305,7 @@ export function App() {
       globeView
     );
     if (hit) {
-      setInspection(inspectMapPoint(world, grid, hit.normX, hit.normY));
+      setInspection(inspectMapPoint(world, grid, hit.normX, hit.normY, "equirectangular"));
     } else {
       setInspection(null);
     }
@@ -281,7 +326,7 @@ export function App() {
       <aside className="sidebar">
         <header className="brand">
           <h1>Map of Nowhere</h1>
-          <p className="subtitle">フェーズ 3: 地殻・気候・水力侵食・河川網モデル</p>
+          <p className="subtitle">自然法則ベース 架空世界地図ジェネレーター</p>
         </header>
 
         <section className="panel">
@@ -310,6 +355,14 @@ export function App() {
           >
             {isGenerating ? "生成中..." : "この条件で世界を生成"}
           </button>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={handleExportPng}
+            disabled={isGenerating || !world}
+          >
+            表示中の地図を PNG 保存
+          </button>
         </section>
 
         <section className="panel">
@@ -337,6 +390,27 @@ export function App() {
             </button>
           </div>
 
+          {viewMode === "2d" && (
+            <label className="control">
+              <div className="control-head">
+                <span>2D 投影図法</span>
+              </div>
+              <select
+                value={projection}
+                onChange={(e) => {
+                  setProjection(e.target.value as MapProjection);
+                  setInspection(null);
+                }}
+              >
+                {PROJECTION_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
           <div className="layer-grid">
             {LAYER_OPTIONS.map((opt) => (
               <button
@@ -355,7 +429,7 @@ export function App() {
               checked={showHydrology}
               onChange={(e) => setShowHydrology(e.target.checked)}
             />
-            <span>自然地形に河川・湖沼を表示</span>
+            <span>河川・湖沼を重ねて表示</span>
           </label>
           <label className="checkbox-row">
             <input
@@ -517,12 +591,6 @@ export function App() {
                 </dd>
               </div>
               <div>
-                <dt>プレート地殻別</dt>
-                <dd>
-                  大陸性 {stats.continentalPlateCount} / 海洋性 {stats.oceanicPlateCount}
-                </dd>
-              </div>
-              <div>
                 <dt>平均気温（全球 / 陸地）</dt>
                 <dd>
                   {stats.meanGlobalTempC.toFixed(1)}°C / {stats.meanLandTempC.toFixed(1)}°C
@@ -533,16 +601,20 @@ export function App() {
                 <dd>{stats.meanLandPrecipMm.toLocaleString()} mm/年</dd>
               </div>
               <div>
-                <dt>乾燥帯（&lt;250mm 陸地比）</dt>
-                <dd>{(stats.aridLandRatio * 100).toFixed(1)}%</dd>
+                <dt>植生（森 / 草 / 砂 / 氷雪）</dt>
+                <dd>
+                  {Math.round(stats.forestLandRatio * 100)} /{" "}
+                  {Math.round(stats.grasslandLandRatio * 100)} /{" "}
+                  {Math.round(stats.desertLandRatio * 100)} /{" "}
+                  {Math.round(stats.iceTundraLandRatio * 100)}%
+                </dd>
               </div>
               <div>
-                <dt>湖沼（陸地比）</dt>
-                <dd>{(stats.lakeLandRatio * 100).toFixed(1)}%</dd>
-              </div>
-              <div>
-                <dt>最大河川流量</dt>
-                <dd>{stats.maxRiverFluxM3s.toLocaleString()} m³/s</dd>
+                <dt>湖沼 / 最大河川流量</dt>
+                <dd>
+                  {(stats.lakeLandRatio * 100).toFixed(1)}% /{" "}
+                  {stats.maxRiverFluxM3s.toLocaleString()} m³/s
+                </dd>
               </div>
               <div>
                 <dt>生成時間</dt>
@@ -617,7 +689,65 @@ export function App() {
         </div>
 
         <div className="legend-bar">
-          {layer === "plates" ? (
+          {layer === "satellite" ? (
+            <>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#164a26" }} />
+                熱帯・温帯森林
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#a4a858" }} />
+                サバンナ・ステップ
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#d4b884" }} />
+                砂漠・乾燥帯
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#7a806c" }} />
+                ツンドラ・高山帯
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#eef4fa" }} />
+                氷床・万年雪・海氷
+              </span>
+            </>
+          ) : layer === "biome" ? (
+            <>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#166630" }} />
+                熱帯雨林
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#9aba56" }} />
+                サバンナ
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#e6c276" }} />
+                熱帯砂漠
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#b8c06c" }} />
+                ステップ
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#4c9454" }} />
+                温帯林
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#346856" }} />
+                タイガ
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#94a498" }} />
+                ツンドラ
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#eaf2fa" }} />
+                氷床・雪線
+              </span>
+            </>
+          ) : layer === "plates" ? (
             <>
               <span className="legend-item">
                 <i className="swatch" style={{ background: "#ff388a" }} />
@@ -776,6 +906,20 @@ export function App() {
           {inspection ? (
             <div className="inspector-sections">
               <div className="inspector-group">
+                <h3>植生・気候区分</h3>
+                <dl className="inspector-list">
+                  <div>
+                    <dt>バイオーム</dt>
+                    <dd>{inspection.biomeLabel}</dd>
+                  </div>
+                  <div>
+                    <dt>ケッペン気候区分</dt>
+                    <dd>{inspection.koppenLabel}</dd>
+                  </div>
+                </dl>
+              </div>
+
+              <div className="inspector-group">
                 <h3>地形・地殻</h3>
                 <dl className="inspector-list">
                   <div>
@@ -816,15 +960,13 @@ export function App() {
               </div>
 
               <div className="inspector-group">
-                <h3>気候・大気・海流</h3>
+                <h3>気候・大気・水系</h3>
                 <dl className="inspector-list">
                   <div>
                     <dt>年平均気温</dt>
-                    <dd>{inspection.temperatureC.toFixed(1)}°C</dd>
-                  </div>
-                  <div>
-                    <dt>季節較差</dt>
-                    <dd>{inspection.tempRangeC}°C</dd>
+                    <dd>
+                      {inspection.temperatureC.toFixed(1)}°C（年較差 {inspection.tempRangeC}°C）
+                    </dd>
                   </div>
                   <div>
                     <dt>年降水量</dt>
@@ -854,13 +996,13 @@ export function App() {
             <div className="inspector-empty">
               <p>
                 {viewMode === "3d"
-                  ? "球体上にカーソルを合わせると、その地点の地形・地殻・気候の詳細情報を表示します。"
-                  : "地図上にカーソルを合わせると、その地点の地形・地殻・気候の詳細情報を表示します。"}
+                  ? "球体上にカーソルを合わせると、その地点のバイオーム・気候区分・地形・地殻の詳細情報を表示します。"
+                  : "地図上にカーソルを合わせると、その地点のバイオーム・気候区分・地形・地殻の詳細情報を表示します。"}
               </p>
               <p className="inspector-subhint">
                 {viewMode === "3d"
                   ? "ドラッグで極や裏側まで自在に回転でき、ホイールで拡大縮小できます。"
-                  : "左パネルから「球体 (3D)」に切り替えると、極や裏側を歪みなく確認できます。"}
+                  : "左パネルから「2D 投影図法」や「球体 (3D)」を切り替えられます。"}
               </p>
             </div>
           )}
