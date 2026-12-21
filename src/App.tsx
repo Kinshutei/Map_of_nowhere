@@ -39,10 +39,43 @@ import type {
 
 const MAP_WIDTH = 2400;
 const MAP_HEIGHT = 1200;
-const REGIONAL_SIZE = 1000;
-const EXPORT_REGIONAL_SIZE = 2400;
-const GLOBE_SIZE = 1200;
+const MAX_REGIONAL_DIM = 1280;
+const MAX_GLOBE_DIM = 1400;
+const EXPORT_MAX_DIM = 2400;
 const MAX_MERCATOR_ZOOM = 500.0;
+
+interface FrameSize {
+  width: number;
+  height: number;
+}
+
+function fitRenderDims(
+  frameW: number,
+  frameH: number,
+  maxDim: number
+): { width: number; height: number } {
+  const safeW = Math.max(320, frameW);
+  const safeH = Math.max(320, frameH);
+  const scale = Math.min(1, maxDim / Math.max(safeW, safeH));
+  return {
+    width: Math.max(320, Math.round((safeW * scale) / 2) * 2),
+    height: Math.max(320, Math.round((safeH * scale) / 2) * 2),
+  };
+}
+
+function scaleToMaxDim(
+  frameW: number,
+  frameH: number,
+  targetMaxDim: number
+): { width: number; height: number } {
+  const safeW = Math.max(320, frameW);
+  const safeH = Math.max(320, frameH);
+  const scale = targetMaxDim / Math.max(safeW, safeH);
+  return {
+    width: Math.max(320, Math.round((safeW * scale) / 2) * 2),
+    height: Math.max(320, Math.round((safeH * scale) / 2) * 2),
+  };
+}
 
 interface Map2DViewState {
   zoom: number;
@@ -109,6 +142,8 @@ export function App() {
   const [showHumanGeo, setShowHumanGeo] = useState(true);
   const [mercatorView, setMercatorView] = useState<MercatorViewport>(DEFAULT_MERCATOR_VIEW);
   const [renderedMercatorView, setRenderedMercatorView] = useState<MercatorViewport | null>(null);
+  const [renderedAspect, setRenderedAspect] = useState<number>(1);
+  const [frameSize, setFrameSize] = useState<FrameSize>({ width: 1000, height: 800 });
   const [isRenderingRegion, setIsRenderingRegion] = useState(false);
   const [isExportingPng, setIsExportingPng] = useState(false);
   const [map2DView, setMap2DView] = useState<Map2DViewState>(DEFAULT_MAP_2D_VIEW);
@@ -170,7 +205,8 @@ export function App() {
       grat: boolean,
       borders: boolean,
       human: boolean,
-      size = REGIONAL_SIZE,
+      renderW: number,
+      renderH: number,
       isExport = false
     ) => {
       if (!workerRef.current || !worldRef.current) return;
@@ -185,8 +221,8 @@ export function App() {
         type: "renderRegion",
         renderId,
         viewport: vp,
-        width: size,
-        height: size,
+        width: renderW,
+        height: renderH,
         layer: targetLayer,
         showHydrology: hydro,
         showGraticule: grat,
@@ -266,6 +302,7 @@ export function App() {
         if (msg.renderId !== regionRenderIdRef.current) return;
         regionalResultRef.current = msg.result;
         setRenderedMercatorView(msg.result.viewport);
+        setRenderedAspect(msg.result.width / Math.max(1, msg.result.height));
         setIsRenderingRegion(false);
         if (mapCanvasRef.current) {
           compositeRegionalCanvas(mapCanvasRef.current, msg.result, w, g);
@@ -296,6 +333,30 @@ export function App() {
       workerRef.current = null;
     };
   }, [runSimulation]);
+
+  // 中央地図枠の実サイズを ResizeObserver で監視し、ウインドウ伸縮に追従させる
+  useEffect(() => {
+    const frame = mapFrameRef.current;
+    if (!frame) return undefined;
+    const syncSize = () => {
+      const rect = frame.getBoundingClientRect();
+      const w = Math.max(320, Math.round(rect.width));
+      const h = Math.max(320, Math.round(rect.height));
+      setFrameSize((prev) =>
+        Math.abs(prev.width - w) < 2 && Math.abs(prev.height - h) < 2
+          ? prev
+          : { width: w, height: h }
+      );
+    };
+    syncSize();
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(frame);
+    return () => ro.disconnect();
+  }, []);
+
+  const regionalDims = fitRenderDims(frameSize.width, frameSize.height, MAX_REGIONAL_DIM);
+  const globeDims = fitRenderDims(frameSize.width, frameSize.height, MAX_GLOBE_DIM);
+  const frameAspect = frameSize.width / Math.max(1, frameSize.height);
 
   // WebGL 3D 地球儀レンダラーと正距円筒オフスクリーンキャンバスを初期化
   useEffect(() => {
@@ -386,7 +447,9 @@ export function App() {
         showHydrology,
         showGraticule,
         showBorders,
-        showHumanGeo
+        showHumanGeo,
+        regionalDims.width,
+        regionalDims.height
       );
       return;
     }
@@ -399,7 +462,9 @@ export function App() {
         showHydrology,
         showGraticule,
         showBorders,
-        showHumanGeo
+        showHumanGeo,
+        regionalDims.width,
+        regionalDims.height
       );
     }, 70);
 
@@ -420,15 +485,17 @@ export function App() {
     showGraticule,
     showBorders,
     showHumanGeo,
+    regionalDims.width,
+    regionalDims.height,
     requestRegionRender,
   ]);
 
-  // 3D 地球儀の視点回転・ズーム時のみ軽量 WebGL 再描画
+  // 3D 地球儀の視点回転・ズーム・ウインドウリサイズ時の軽量 WebGL 再描画
   useEffect(() => {
     globeViewRef.current = globeView;
     if (viewMode !== "3d" || !globeRendererRef.current || !world) return;
     globeRendererRef.current.render(globeView);
-  }, [viewMode, globeView, world]);
+  }, [viewMode, globeView, world, globeDims.width, globeDims.height]);
 
   // 2D / 3D のホイールズーム（ページスクロール防止のため non-passive で登録）
   useEffect(() => {
@@ -444,6 +511,7 @@ export function App() {
         }));
       } else if (projection === "mercator") {
         const rect = frame.getBoundingClientRect();
+        const aspect = rect.width / Math.max(1, rect.height);
         const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
         const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
         setMercatorView((prev) => {
@@ -451,10 +519,10 @@ export function App() {
           if (nextZoom <= 1.01) {
             return DEFAULT_MERCATOR_VIEW;
           }
-          // カーソル直下の地理座標を固定したまま拡大縮小（Google マップ同様の操作感）
-          const anchorX = prev.centerX + (normX - 0.5) / prev.zoom;
+          // カーソル直下の地理座標を固定したまま拡大縮小（任意縦横比対応）
+          const anchorX = prev.centerX + ((normX - 0.5) * aspect) / prev.zoom;
           const anchorY = prev.centerY + (normY - 0.5) / prev.zoom;
-          const nextCenterX = wrapUnit(anchorX - (normX - 0.5) / nextZoom);
+          const nextCenterX = wrapUnit(anchorX - ((normX - 0.5) * aspect) / nextZoom);
           const nextCenterY = clampMercatorCenterY(
             anchorY - (normY - 0.5) / nextZoom,
             nextZoom
@@ -500,6 +568,7 @@ export function App() {
   const handleExportPng = () => {
     if (!world) return;
     if (viewMode === "2d" && projection === "mercator") {
+      const exp = scaleToMaxDim(frameSize.width, frameSize.height, EXPORT_MAX_DIM);
       requestRegionRender(
         mercatorView,
         layer,
@@ -507,7 +576,8 @@ export function App() {
         showGraticule,
         showBorders,
         showHumanGeo,
-        EXPORT_REGIONAL_SIZE,
+        exp.width,
+        exp.height,
         true
       );
       return;
@@ -541,14 +611,15 @@ export function App() {
   const handleMapDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (projection !== "mercator" || !mapFrameRef.current) return;
     const rect = mapFrameRef.current.getBoundingClientRect();
+    const aspect = rect.width / Math.max(1, rect.height);
     const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
     setMercatorView((prev) => {
       const nextZoom = Math.min(MAX_MERCATOR_ZOOM, prev.zoom * 2.5);
-      const anchorX = prev.centerX + (normX - 0.5) / prev.zoom;
+      const anchorX = prev.centerX + ((normX - 0.5) * aspect) / prev.zoom;
       const anchorY = prev.centerY + (normY - 0.5) / prev.zoom;
       return {
-        centerX: wrapUnit(anchorX - (normX - 0.5) / nextZoom),
+        centerX: wrapUnit(anchorX - ((normX - 0.5) * aspect) / nextZoom),
         centerY: clampMercatorCenterY(anchorY - (normY - 0.5) / nextZoom, nextZoom),
         zoom: nextZoom,
       };
@@ -576,11 +647,10 @@ export function App() {
 
       const frameRect = mapFrameRef.current?.getBoundingClientRect();
       if (projection === "mercator") {
-        const fw = frameRect?.width || 700;
         const fh = frameRect?.height || 700;
         setMercatorView((prev) => ({
           ...prev,
-          centerX: wrapUnit(prev.centerX - dx / (fw * prev.zoom)),
+          centerX: wrapUnit(prev.centerX - dx / (fh * prev.zoom)),
           centerY: clampMercatorCenterY(
             prev.centerY - dy / (fh * prev.zoom),
             prev.zoom
@@ -613,9 +683,11 @@ export function App() {
         return;
       }
 
-      const span = 1 / mercatorView.zoom;
-      const mx = wrapUnit(mercatorView.centerX + (normX - 0.5) * span);
-      const my = mercatorView.centerY + (normY - 0.5) * span;
+      const aspect = rect.width / Math.max(1, rect.height);
+      const spanY = 1 / mercatorView.zoom;
+      const spanX = spanY * aspect;
+      const mx = wrapUnit(mercatorView.centerX + (normX - 0.5) * spanX);
+      const my = mercatorView.centerY + (normY - 0.5) * spanY;
       if (my < 0 || my > 1) {
         setInspection(null);
         return;
@@ -715,13 +787,13 @@ export function App() {
   let mapTransformStyle: string | undefined;
   if (viewMode === "2d") {
     if (projection === "mercator") {
-      if (renderedMercatorView) {
+      if (renderedMercatorView && Math.abs(renderedAspect - frameAspect) < 0.03) {
         const s = mercatorView.zoom / renderedMercatorView.zoom;
         let dMx = renderedMercatorView.centerX - mercatorView.centerX;
         if (dMx > 0.5) dMx -= 1;
         if (dMx < -0.5) dMx += 1;
         const dMy = renderedMercatorView.centerY - mercatorView.centerY;
-        const txPct = dMx * mercatorView.zoom * 100;
+        const txPct = ((dMx * mercatorView.zoom) / frameAspect) * 100;
         const tyPct = dMy * mercatorView.zoom * 100;
         if (Math.abs(s - 1) > 1e-4 || Math.abs(txPct) > 0.01 || Math.abs(tyPct) > 0.01) {
           mapTransformStyle = `translate(${txPct.toFixed(3)}%, ${tyPct.toFixed(3)}%) scale(${s.toFixed(4)})`;
@@ -732,7 +804,7 @@ export function App() {
     }
   }
 
-  const mercatorWidthKm = computeMercatorViewWidthKm(mercatorView);
+  const mercatorWidthKm = computeMercatorViewWidthKm(mercatorView, frameAspect);
   const stats = world?.stats;
 
   return (
@@ -1080,8 +1152,8 @@ export function App() {
         <div className="map-frame" ref={mapFrameRef}>
           <canvas
             ref={mapCanvasRef}
-            width={projection === "mercator" ? REGIONAL_SIZE : MAP_WIDTH}
-            height={projection === "mercator" ? REGIONAL_SIZE : MAP_HEIGHT}
+            width={projection === "mercator" ? regionalDims.width : MAP_WIDTH}
+            height={projection === "mercator" ? regionalDims.height : MAP_HEIGHT}
             style={mapTransformStyle ? { transform: mapTransformStyle } : undefined}
             className={
               viewMode === "2d"
@@ -1107,8 +1179,8 @@ export function App() {
           />
           <canvas
             ref={globeCanvasRef}
-            width={GLOBE_SIZE}
-            height={GLOBE_SIZE}
+            width={globeDims.width}
+            height={globeDims.height}
             className={
               viewMode === "3d"
                 ? isDraggingGlobe

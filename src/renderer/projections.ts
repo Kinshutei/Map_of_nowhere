@@ -57,10 +57,17 @@ export function mercatorNormToLonLat(
   return { lon, lat };
 }
 
-/** メルカトルビューポートの現在の実距離表示幅 (km) を返す */
-export function computeMercatorViewWidthKm(view: MercatorViewport): number {
+/** メルカトルビューポートの現在の実距離表示幅 (km) を返す（aspect = width / height） */
+export function computeMercatorViewWidthKm(
+  view: MercatorViewport,
+  aspect = 1
+): number {
   const { lat } = mercatorNormToLonLat(view.centerX, view.centerY);
-  return (EARTH_CIRCUMFERENCE_KM * Math.max(0.08, Math.cos(lat))) / Math.max(1, view.zoom);
+  const safeAspect = Math.max(0.25, aspect);
+  return (
+    (EARTH_CIRCUMFERENCE_KM * Math.max(0.08, Math.cos(lat)) * safeAspect) /
+    Math.max(1, view.zoom)
+  );
 }
 
 const PI = Math.PI;

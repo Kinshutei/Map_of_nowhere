@@ -304,7 +304,8 @@ class LocalMinHeap {
 }
 
 interface LocalHydrologyGrid {
-  gridN: number;
+  gridW: number;
+  gridH: number;
   padRatio: number;
   /** 0..1 の滑らか湖沼マスク（ピクセルへ双線形アップサンプルして輪郭を滑らかにする） */
   lakeMask: Float32Array;
@@ -361,40 +362,46 @@ function smoothRiverPolyline(raw: number[]): Float32Array {
 function computeLocalHydrology(
   ctx: RegionalBaseContext,
   viewport: MercatorViewport,
-  viewWidthKm: number
+  viewWidthKm: number,
+  aspect: number
 ): LocalHydrologyGrid {
-  const N = 224;
+  const safeAspect = Math.max(0.4, Math.min(2.6, aspect));
+  const gridW = Math.max(144, Math.min(320, Math.round(224 * Math.sqrt(safeAspect))));
+  const gridH = Math.max(144, Math.min(320, Math.round(224 / Math.sqrt(safeAspect))));
+  const totalCells = gridW * gridH;
   const padRatio = 0.24;
-  const span = 1 / viewport.zoom;
-  const totalSpan = span * (1 + padRatio * 2);
-  const minMx = viewport.centerX - totalSpan * 0.5;
-  const minMy = viewport.centerY - totalSpan * 0.5;
-  const cellKm = (viewWidthKm * (1 + padRatio * 2)) / N;
+  const spanY = 1 / viewport.zoom;
+  const spanX = spanY * safeAspect;
+  const totalSpanX = spanX * (1 + padRatio * 2);
+  const totalSpanY = spanY * (1 + padRatio * 2);
+  const minMx = viewport.centerX - totalSpanX * 0.5;
+  const minMy = viewport.centerY - totalSpanY * 0.5;
+  const cellKm = (viewWidthKm * (1 + padRatio * 2)) / gridW;
   const cellAreaKm2 = cellKm * cellKm;
 
   const { baseGrid } = ctx;
   const bw = baseGrid.width;
   const bh = baseGrid.height;
 
-  const elev = new Float32Array(N * N);
-  const valleyCarve = new Float32Array(N * N);
-  const runoff = new Float32Array(N * N);
-  const localPrecip = new Float32Array(N * N);
-  const localTemp = new Float32Array(N * N);
-  const globalLakeHint = new Uint8Array(N * N);
+  const elev = new Float32Array(totalCells);
+  const valleyCarve = new Float32Array(totalCells);
+  const runoff = new Float32Array(totalCells);
+  const localPrecip = new Float32Array(totalCells);
+  const localTemp = new Float32Array(totalCells);
+  const globalLakeHint = new Uint8Array(totalCells);
 
-  for (let gy = 0; gy < N; gy++) {
-    const my = minMy + ((gy + 0.5) / N) * totalSpan;
+  for (let gy = 0; gy < gridH; gy++) {
+    const my = minMy + ((gy + 0.5) / gridH) * totalSpanY;
     const clampedMy = Math.max(0.0005, Math.min(0.9995, my));
     const lat = 2 * Math.atan(Math.exp((0.5 - clampedMy) * TWO_PI)) - HALF_PI;
     const cosLat = Math.cos(lat);
     const sinLat = Math.sin(lat);
     const fy = ((HALF_PI - lat) / Math.PI) * bh - 0.5;
     const nyNearest = Math.max(0, Math.min(bh - 1, Math.round(fy)));
-    const row = gy * N;
+    const row = gy * gridW;
 
-    for (let gx = 0; gx < N; gx++) {
-      const mx = wrapUnit(minMx + ((gx + 0.5) / N) * totalSpan);
+    for (let gx = 0; gx < gridW; gx++) {
+      const mx = wrapUnit(minMx + ((gx + 0.5) / gridW) * totalSpanX);
       const lon = mx * TWO_PI - Math.PI;
       const fx = mx * bw - 0.5;
       const nxNearest = ((Math.round(fx) % bw) + bw) % bw;
@@ -428,10 +435,10 @@ function computeLocalHydrology(
     }
   }
 
-  // 全球の主要大河がビューポートを通過する場合、谷筋を穏やかに刻み、上流からの流入量を注入して連続性を保つ
   const segs = ctx.riverSegments;
   const centerX = viewport.centerX;
-  const halfCheck = totalSpan * 0.58;
+  const halfCheckX = totalSpanX * 0.58;
+  const halfCheckY = totalSpanY * 0.58;
   for (let i = 0; i < segs.length; i += 5) {
     const lon0 = segs[i];
     const lat0 = segs[i + 1];
@@ -451,28 +458,27 @@ function computeLocalHydrology(
     const mx1 = centerX + dx1;
 
     if (
-      Math.max(mx0, mx1) < centerX - halfCheck ||
-      Math.min(mx0, mx1) > centerX + halfCheck ||
-      Math.max(my0, my1) < viewport.centerY - halfCheck ||
-      Math.min(my0, my1) > viewport.centerY + halfCheck
+      Math.max(mx0, mx1) < centerX - halfCheckX ||
+      Math.min(mx0, mx1) > centerX + halfCheckX ||
+      Math.max(my0, my1) < viewport.centerY - halfCheckY ||
+      Math.min(my0, my1) > viewport.centerY + halfCheckY
     ) {
       continue;
     }
 
-    const gx0 = ((mx0 - minMx) / totalSpan) * N;
-    const gy0 = ((my0 - minMy) / totalSpan) * N;
-    const gx1 = ((mx1 - minMx) / totalSpan) * N;
-    const gy1 = ((my1 - minMy) / totalSpan) * N;
+    const gx0 = ((mx0 - minMx) / totalSpanX) * gridW;
+    const gy0 = ((my0 - minMy) / totalSpanY) * gridH;
+    const gx1 = ((mx1 - minMx) / totalSpanX) * gridW;
+    const gy1 = ((my1 - minMy) / totalSpanY) * gridH;
 
-    const steps = Math.max(2, Math.min(160, Math.ceil(Math.hypot(gx1 - gx0, gy1 - gy0) * 1.4)));
+    const steps = Math.max(2, Math.min(180, Math.ceil(Math.hypot(gx1 - gx0, gy1 - gy0) * 1.4)));
     const carveDepth = Math.min(110, 26 + Math.log10(Math.max(500, flux) / 400) * 34);
     const radius = 3;
 
-    // 領域外から流入する上流端には全球流量を注入
     const u0x = Math.round(gx0);
     const u0y = Math.round(gy0);
-    if (u0x >= 1 && u0x < N - 1 && u0y >= 1 && u0y < N - 1) {
-      const uidx = u0y * N + u0x;
+    if (u0x >= 1 && u0x < gridW - 1 && u0y >= 1 && u0y < gridH - 1) {
+      const uidx = u0y * gridW + u0x;
       if (elev[uidx] >= 0) {
         runoff[uidx] = Math.max(runoff[uidx], flux * 0.25);
       }
@@ -484,17 +490,17 @@ function computeLocalHydrology(
       const cy = gy0 + (gy1 - gy0) * t;
       const ix = Math.round(cx);
       const iy = Math.round(cy);
-      if (ix < -radius || ix >= N + radius || iy < -radius || iy >= N + radius) continue;
+      if (ix < -radius || ix >= gridW + radius || iy < -radius || iy >= gridH + radius) continue;
       for (let oy = -radius; oy <= radius; oy++) {
         const py = iy + oy;
-        if (py < 0 || py >= N) continue;
+        if (py < 0 || py >= gridH) continue;
         for (let ox = -radius; ox <= radius; ox++) {
           const px = ix + ox;
-          if (px < 0 || px >= N) continue;
+          if (px < 0 || px >= gridW) continue;
           const d = Math.hypot(px - cx, py - cy);
           if (d >= radius) continue;
           const w = Math.pow(1 - d / radius, 1.6);
-          const idx = py * N + px;
+          const idx = py * gridW + px;
           const cut = carveDepth * w;
           if (cut > valleyCarve[idx] && elev[idx] > 4) {
             valleyCarve[idx] = cut;
@@ -504,30 +510,28 @@ function computeLocalHydrology(
     }
   }
 
-  // 谷の彫り込みを適用（海面下には沈めない）
-  for (let i = 0; i < N * N; i++) {
+  for (let i = 0; i < totalCells; i++) {
     if (valleyCarve[i] > 0 && elev[i] > 2) {
       elev[i] = Math.max(2, elev[i] - valleyCarve[i]);
     }
   }
 
-  // D8 Priority-Flood（海洋セル + 外周境界セルを排出口として登録）
-  const visited = new Uint8Array(N * N);
-  const flowTarget = new Int32Array(N * N);
+  const visited = new Uint8Array(totalCells);
+  const flowTarget = new Int32Array(totalCells);
   flowTarget.fill(-1);
-  const waterSurf = new Float32Array(N * N);
-  const pitDepth = new Float32Array(N * N);
-  const visitOrder = new Int32Array(N * N);
+  const waterSurf = new Float32Array(totalCells);
+  const pitDepth = new Float32Array(totalCells);
+  const visitOrder = new Int32Array(totalCells);
   let visitCount = 0;
-  const heap = new LocalMinHeap(N * N);
+  const heap = new LocalMinHeap(totalCells);
 
-  for (let gy = 0; gy < N; gy++) {
-    const row = gy * N;
-    const isBorderY = gy === 0 || gy === N - 1;
-    for (let gx = 0; gx < N; gx++) {
+  for (let gy = 0; gy < gridH; gy++) {
+    const row = gy * gridW;
+    const isBorderY = gy === 0 || gy === gridH - 1;
+    for (let gx = 0; gx < gridW; gx++) {
       const idx = row + gx;
       const h = elev[idx];
-      if (h < 0 || isBorderY || gx === 0 || gx === N - 1) {
+      if (h < 0 || isBorderY || gx === 0 || gx === gridW - 1) {
         visited[idx] = 1;
         waterSurf[idx] = h;
         heap.push(h, idx);
@@ -538,15 +542,15 @@ function computeLocalHydrology(
   while (heap.size > 0) {
     const u = heap.pop();
     visitOrder[visitCount++] = u;
-    const ux = u % N;
-    const uy = (u - ux) / N;
+    const ux = u % gridW;
+    const uy = (u - ux) / gridW;
     const uSurf = waterSurf[u];
 
     for (let dir = 0; dir < 8; dir++) {
       const vx = ux + DX8[dir];
       const vy = uy + DY8[dir];
-      if (vx < 0 || vx >= N || vy < 0 || vy >= N) continue;
-      const v = vy * N + vx;
+      if (vx < 0 || vx >= gridW || vy < 0 || vy >= gridH) continue;
+      const v = vy * gridW + vx;
       if (visited[v]) continue;
       visited[v] = 1;
       flowTarget[v] = u;
@@ -564,17 +568,16 @@ function computeLocalHydrology(
     }
   }
 
-  // 非窪地の通常斜面は最急降下先（8近傍の最大勾配）へ再割り当てし、谷底に沿う自然な蛇行を作る
-  for (let gy = 1; gy < N - 1; gy++) {
-    const row = gy * N;
-    for (let gx = 1; gx < N - 1; gx++) {
+  for (let gy = 1; gy < gridH - 1; gy++) {
+    const row = gy * gridW;
+    for (let gx = 1; gx < gridW - 1; gx++) {
       const idx = row + gx;
       if (elev[idx] < 0 || pitDepth[idx] > 0) continue;
       const selfS = waterSurf[idx];
       let bestTarget = flowTarget[idx];
       let bestSlope = -1;
       for (let dir = 0; dir < 8; dir++) {
-        const nb = (gy + DY8[dir]) * N + (gx + DX8[dir]);
+        const nb = (gy + DY8[dir]) * gridW + (gx + DX8[dir]);
         const drop = selfS - waterSurf[nb];
         if (drop > 0) {
           const sl = drop / DIST8[dir];
@@ -588,16 +591,15 @@ function computeLocalHydrology(
     }
   }
 
-  // 高標高 -> 低標高へ流量と上流セル数を集積
   const orderDesc = new Int32Array(visitCount);
   for (let k = 0; k < visitCount; k++) {
     orderDesc[k] = visitOrder[visitCount - 1 - k];
   }
   orderDesc.sort((a, b) => waterSurf[b] - waterSurf[a]);
 
-  const flux = new Float32Array(N * N);
-  const upCells = new Uint32Array(N * N);
-  for (let i = 0; i < N * N; i++) {
+  const flux = new Float32Array(totalCells);
+  const upCells = new Uint32Array(totalCells);
+  for (let i = 0; i < totalCells; i++) {
     if (elev[i] >= 0) {
       flux[i] = runoff[i];
       upCells[i] = 1;
@@ -613,12 +615,11 @@ function computeLocalHydrology(
     }
   }
 
-  // 湖沼マスク（自然窪地 + 全球湖沼ヒント）を生成し、孤立ノイズ除去＋2回平滑化で有機的な湖岸線を作る
-  const rawLake = new Float32Array(N * N);
-  const lakeKind = new Uint8Array(N * N);
+  const rawLake = new Float32Array(totalCells);
+  const lakeKind = new Uint8Array(totalCells);
   const minPitDepth = Math.max(8.5, Math.min(24, cellKm * 2.2));
 
-  for (let i = 0; i < N * N; i++) {
+  for (let i = 0; i < totalCells; i++) {
     if (elev[i] < 0) continue;
     const isPitLake = pitDepth[i] >= minPitDepth && (upCells[i] >= 16 || flux[i] >= 24);
     const isGlobalLake = globalLakeHint[i] !== WATER_BODY_NONE && pitDepth[i] >= 2.5;
@@ -634,16 +635,15 @@ function computeLocalHydrology(
     }
   }
 
-  // 孤立した1〜2セルの細片ノイズ（四角い点々）を除去
-  const cleanLake = new Float32Array(N * N);
-  for (let gy = 1; gy < N - 1; gy++) {
-    const row = gy * N;
-    for (let gx = 1; gx < N - 1; gx++) {
+  const cleanLake = new Float32Array(totalCells);
+  for (let gy = 1; gy < gridH - 1; gy++) {
+    const row = gy * gridW;
+    for (let gx = 1; gx < gridW - 1; gx++) {
       const i = row + gx;
       if (rawLake[i] < 0.5) continue;
       let nbCnt = 0;
       for (let d = 0; d < 8; d++) {
-        if (rawLake[(gy + DY8[d]) * N + (gx + DX8[d])] >= 0.5) nbCnt++;
+        if (rawLake[(gy + DY8[d]) * gridW + (gx + DX8[d])] >= 0.5) nbCnt++;
       }
       if (nbCnt >= 3) {
         cleanLake[i] = 1;
@@ -652,16 +652,16 @@ function computeLocalHydrology(
   }
 
   let blurA = cleanLake;
-  let blurB = new Float32Array(N * N);
+  let blurB = new Float32Array(totalCells);
   for (let pass = 0; pass < 2; pass++) {
-    for (let gy = 1; gy < N - 1; gy++) {
-      const row = gy * N;
-      for (let gx = 1; gx < N - 1; gx++) {
+    for (let gy = 1; gy < gridH - 1; gy++) {
+      const row = gy * gridW;
+      for (let gx = 1; gx < gridW - 1; gx++) {
         const i = row + gx;
         blurB[i] =
           blurA[i] * 0.36 +
-          (blurA[i - 1] + blurA[i + 1] + blurA[i - N] + blurA[i + N]) * 0.11 +
-          (blurA[i - N - 1] + blurA[i - N + 1] + blurA[i + N - 1] + blurA[i + N + 1]) * 0.05;
+          (blurA[i - 1] + blurA[i + 1] + blurA[i - gridW] + blurA[i + gridW]) * 0.11 +
+          (blurA[i - gridW - 1] + blurA[i - gridW + 1] + blurA[i + gridW - 1] + blurA[i + gridW + 1]) * 0.05;
       }
     }
     const tmp = blurA;
@@ -669,24 +669,23 @@ function computeLocalHydrology(
     blurB = tmp;
   }
   const lakeMask = blurA;
-  for (let i = 0; i < N * N; i++) {
+  for (let i = 0; i < totalCells; i++) {
     if (lakeKind[i] === WATER_BODY_NONE && lakeMask[i] > 0.35) {
       lakeKind[i] = WATER_BODY_FRESHWATER_LAKE;
     }
   }
 
-  // 河川ネットワーク抽出: 十分な集水面積を持つ河川セルを抽出し、連続ポリラインへ連結して滑らか化
-  const minUpCells = Math.max(16, Math.round(N * 0.11));
+  const minUpCells = Math.max(16, Math.round(Math.min(gridW, gridH) * 0.11));
   const minFlux = Math.max(1.2, cellAreaKm2 * 0.09);
-  const isStream = new Uint8Array(N * N);
-  const inDegree = new Uint8Array(N * N);
+  const isStream = new Uint8Array(totalCells);
+  const inDegree = new Uint8Array(totalCells);
 
-  for (let i = 0; i < N * N; i++) {
-    if (elev[i] >= 0 && rawLake[i] < 0.5 && (upCells[i] >= minUpCells && flux[i] >= minFlux)) {
+  for (let i = 0; i < totalCells; i++) {
+    if (elev[i] >= 0 && rawLake[i] < 0.5 && upCells[i] >= minUpCells && flux[i] >= minFlux) {
       isStream[i] = 1;
     }
   }
-  for (let i = 0; i < N * N; i++) {
+  for (let i = 0; i < totalCells; i++) {
     if (!isStream[i]) continue;
     const t = flowTarget[i];
     if (t >= 0 && isStream[t]) {
@@ -694,26 +693,26 @@ function computeLocalHydrology(
     }
   }
 
-  // 流量降順に上流端から下流へトレースして本流・支流ポリラインを構築
   const heads: number[] = [];
-  for (let i = 0; i < N * N; i++) {
+  for (let i = 0; i < totalCells; i++) {
     if (isStream[i] && inDegree[i] === 0) {
       heads.push(i);
     }
   }
   heads.sort((a, b) => upCells[b] - upCells[a]);
 
-  const traced = new Uint8Array(N * N);
+  const traced = new Uint8Array(totalCells);
   const polylines: RegionalRiverPolyline[] = [];
 
   const gridToViewNorm = (gx: number, gy: number): [number, number] => {
-    const u = (gx + 0.5) / N; // 0..1 within padded box
-    const v = (gy + 0.5) / N;
-    const nx = (u * (1 + padRatio * 2) - padRatio);
-    const ny = (v * (1 + padRatio * 2) - padRatio);
+    const u = (gx + 0.5) / gridW;
+    const v = (gy + 0.5) / gridH;
+    const nx = u * (1 + padRatio * 2) - padRatio;
+    const ny = v * (1 + padRatio * 2) - padRatio;
     return [nx, ny];
   };
 
+  const maxWalk = (gridW + gridH) * 2;
   for (let hIdx = 0; hIdx < heads.length; hIdx++) {
     let cur = heads[hIdx];
     const pts: number[] = [];
@@ -721,9 +720,9 @@ function computeLocalHydrology(
     let inViewAny = false;
     let guard = 0;
 
-    while (cur >= 0 && guard++ < N * 4) {
-      const gx = cur % N;
-      const gy = (cur - gx) / N;
+    while (cur >= 0 && guard++ < maxWalk) {
+      const gx = cur % gridW;
+      const gy = (cur - gx) / gridW;
       const [nx, ny] = gridToViewNorm(gx, gy);
       const f = flux[cur];
       if (f > maxF) maxF = f;
@@ -732,25 +731,21 @@ function computeLocalHydrology(
       }
       pts.push(nx, ny, f);
 
-      if (traced[cur]) {
-        // 既に描かれた本流へ合流した時点で終了（合流点まで繋げる）
-        break;
-      }
+      if (traced[cur]) break;
       traced[cur] = 1;
 
       const nxt = flowTarget[cur];
       if (nxt < 0) break;
       if (elev[nxt] < 0) {
-        // 河口: 海岸線まで 1 ステップ伸ばして自然に海へ注ぐ
-        const ngx = nxt % N;
-        const ngy = (nxt - ngx) / N;
+        const ngx = nxt % gridW;
+        const ngy = (nxt - ngx) / gridW;
         const [nnx, nny] = gridToViewNorm(ngx, ngy);
         pts.push(nx * 0.35 + nnx * 0.65, ny * 0.35 + nny * 0.65, f);
         break;
       }
       if (rawLake[nxt] >= 0.5) {
-        const ngx = nxt % N;
-        const ngy = (nxt - ngx) / N;
+        const ngx = nxt % gridW;
+        const ngy = (nxt - ngx) / gridW;
         const [nnx, nny] = gridToViewNorm(ngx, ngy);
         pts.push(nnx, nny, f);
         break;
@@ -767,7 +762,8 @@ function computeLocalHydrology(
   }
 
   return {
-    gridN: N,
+    gridW,
+    gridH,
     padRatio,
     lakeMask,
     lakeKind,
@@ -776,16 +772,18 @@ function computeLocalHydrology(
   };
 }
 
-/** 俯瞰ズーム時（>= 2600 km）用の整理済み全球河川ポリラインをビューポート座標へ変換 */
+/** 俯瞰ズーム時（>= 2600 km）用の整理済み全球河川ポリラインを任意アスペクト比ビューポートへ変換 */
 function extractGlobalRiverPolylinesForViewport(
   ctx: RegionalBaseContext,
-  viewport: MercatorViewport
+  viewport: MercatorViewport,
+  aspect: number
 ): RegionalRiverPolyline[] {
   const segs = ctx.riverSegments;
-  const span = 1 / viewport.zoom;
-  const minMx = viewport.centerX - span * 0.5;
-  const minMy = viewport.centerY - span * 0.5;
-  const halfCheck = span * 0.65;
+  const spanY = 1 / viewport.zoom;
+  const spanX = spanY * aspect;
+  const minMx = viewport.centerX - spanX * 0.5;
+  const minMy = viewport.centerY - spanY * 0.5;
+  const maxWrap = Math.ceil(spanX * 0.5 + 0.55);
   const out: RegionalRiverPolyline[] = [];
 
   for (let i = 0; i < segs.length; i += 5) {
@@ -798,52 +796,47 @@ function extractGlobalRiverPolylinesForViewport(
 
     const [mx0Raw, my0] = lonLatToMercatorNorm(lon0, lat0);
     const [mx1Raw, my1] = lonLatToMercatorNorm(lon1, lat1);
-
-    let dx0 = mx0Raw - viewport.centerX;
-    if (dx0 > 0.5) dx0 -= 1;
-    if (dx0 < -0.5) dx0 += 1;
-    let dx1 = mx1Raw - viewport.centerX;
-    if (dx1 > 0.5) dx1 -= 1;
-    if (dx1 < -0.5) dx1 += 1;
-    // 日付変更線を跨ぐセグメントはスキップ
-    if (Math.abs(dx1 - dx0) > 0.45) continue;
-
-    const mx0 = viewport.centerX + dx0;
-    const mx1 = viewport.centerX + dx1;
     if (
-      Math.max(mx0, mx1) < viewport.centerX - halfCheck ||
-      Math.min(mx0, mx1) > viewport.centerX + halfCheck ||
-      Math.max(my0, my1) < viewport.centerY - halfCheck ||
-      Math.min(my0, my1) > viewport.centerY + halfCheck
+      Math.max(my0, my1) < minMy - spanY * 0.1 ||
+      Math.min(my0, my1) > minMy + spanY * 1.1
     ) {
       continue;
     }
+    if (Math.abs(mx1Raw - mx0Raw) > 0.45) continue;
 
-    const x0 = (mx0 - minMx) / span;
-    const y0 = (my0 - minMy) / span;
-    const x1 = (mx1 - minMx) / span;
-    const y1 = (my1 - minMy) / span;
+    const y0 = (my0 - minMy) / spanY;
+    const y1 = (my1 - minMy) / spanY;
 
-    // 決定論的な穏やかな蛇行を 3 点挿入して曲線化
-    const dx = x1 - x0;
-    const dy = y1 - y0;
-    const len = Math.hypot(dx, dy);
-    if (len < 1e-4) continue;
-    const nx = -dy / len;
-    const ny = dx / len;
-    const sv = lon0 * 17.3 + lat0 * 31.7 + lon1 * 11.1 + lat1 * 23.9;
-    const r1 = (Math.sin(sv * 127.1 + 311.7) * 43758.5453) % 1;
-    const r2 = (Math.sin(sv * 269.5 + 183.3) * 43758.5453) % 1;
-    const o1 = (r1 * 2 - 1) * len * 0.16;
-    const o2 = (r2 * 2 - 1) * len * 0.16;
+    for (let shift = -maxWrap; shift <= maxWrap; shift++) {
+      const mx0 = mx0Raw + shift;
+      const mx1 = mx1Raw + shift;
+      if (Math.max(mx0, mx1) < minMx - spanX * 0.08 || Math.min(mx0, mx1) > minMx + spanX * 1.08) {
+        continue;
+      }
+      const x0 = (mx0 - minMx) / spanX;
+      const x1 = (mx1 - minMx) / spanX;
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const len = Math.hypot(dx, dy);
+      if (len < 1e-4) continue;
+      const nx = -dy / len;
+      const ny = dx / len;
+      const sv = lon0 * 17.3 + lat0 * 31.7 + lon1 * 11.1 + lat1 * 23.9;
+      const r1 = (Math.sin(sv * 127.1 + 311.7) * 43758.5453) % 1;
+      const r2 = (Math.sin(sv * 269.5 + 183.3) * 43758.5453) % 1;
+      const o1 = (r1 * 2 - 1) * len * 0.16;
+      const o2 = (r2 * 2 - 1) * len * 0.16;
 
-    const pts = new Float32Array([
-      x0, y0, flux,
-      x0 + dx * 0.33 + nx * o1, y0 + dy * 0.33 + ny * o1, flux,
-      x0 + dx * 0.67 + nx * o2, y0 + dy * 0.67 + ny * o2, flux,
-      x1, y1, flux,
-    ]);
-    out.push({ points: pts, maxFlux: flux });
+      out.push({
+        points: new Float32Array([
+          x0, y0, flux,
+          x0 + dx * 0.33 + nx * o1, y0 + dy * 0.33 + ny * o1, flux,
+          x0 + dx * 0.67 + nx * o2, y0 + dy * 0.67 + ny * o2, flux,
+          x1, y1, flux,
+        ]),
+        maxFlux: flux,
+      });
+    }
   }
   return out;
 }
@@ -863,14 +856,16 @@ export function renderRegionalViewport(
   showHumanGeo = true
 ): RegionalRenderResult {
   const t0 = performance.now();
-  const viewWidthKm = computeMercatorViewWidthKm(viewport);
+  const aspect = width / Math.max(1, height);
+  const viewWidthKm = computeMercatorViewWidthKm(viewport, aspect);
   const kmPerPx = viewWidthKm / width;
-  const span = 1 / viewport.zoom;
-  const minMx = viewport.centerX - span * 0.5;
-  const minMy = viewport.centerY - span * 0.5;
+  const spanY = 1 / viewport.zoom;
+  const spanX = spanY * aspect;
+  const minMx = viewport.centerX - spanX * 0.5;
+  const minMy = viewport.centerY - spanY * 0.5;
 
   const useLocalHydrology =
-    viewWidthKm < 2600 &&
+    viewWidthKm / Math.max(1, aspect) < 2800 &&
     (layer === "hydrology" ||
       ((layer === "atlas" ||
         layer === "political" ||
@@ -880,7 +875,7 @@ export function renderRegionalViewport(
         showHydrology));
 
   const localHydro = useLocalHydrology
-    ? computeLocalHydrology(ctx, viewport, viewWidthKm)
+    ? computeLocalHydrology(ctx, viewport, viewWidthKm, aspect)
     : null;
 
   const { baseGrid } = ctx;
@@ -903,7 +898,7 @@ export function renderRegionalViewport(
   const nxNearestTable = new Int32Array(width);
 
   for (let px = 0; px < width; px++) {
-    const mx = wrapUnit(minMx + ((px + 0.5) / width) * span);
+    const mx = wrapUnit(minMx + ((px + 0.5) / width) * spanX);
     const lon = mx * TWO_PI - Math.PI;
     lonTable[px] = lon;
     cosLonTable[px] = Math.cos(lon);
@@ -915,7 +910,7 @@ export function renderRegionalViewport(
 
   // Pass 1: ネイティブピクセル解像度の詳細標高場 & 滑らか湖沼カバレッジを評価
   for (let py = 0; py < height; py++) {
-    const my = Math.max(0.0005, Math.min(0.9995, minMy + ((py + 0.5) / height) * span));
+    const my = Math.max(0.0005, Math.min(0.9995, minMy + ((py + 0.5) / height) * spanY));
     const lat = 2 * Math.atan(Math.exp((0.5 - my) * TWO_PI)) - HALF_PI;
     const cosLat = Math.cos(lat);
     const sinLat = Math.sin(lat);
@@ -928,7 +923,7 @@ export function renderRegionalViewport(
     let hyF = 0;
     if (localHydro) {
       const v = (py + 0.5) / height;
-      hyF = ((v + localHydro.padRatio) / (1 + localHydro.padRatio * 2)) * localHydro.gridN - 0.5;
+      hyF = ((v + localHydro.padRatio) / (1 + localHydro.padRatio * 2)) * localHydro.gridH - 0.5;
     }
 
     for (let px = 0; px < width; px++) {
@@ -949,19 +944,19 @@ export function renderRegionalViewport(
 
       if (localHydro) {
         const u = (px + 0.5) / width;
-        const hxF = ((u + localHydro.padRatio) / (1 + localHydro.padRatio * 2)) * localHydro.gridN - 0.5;
-        const carve = sampleBilinearScalar(localHydro.valleyCarve, localHydro.gridN, localHydro.gridN, hxF, hyF);
+        const hxF = ((u + localHydro.padRatio) / (1 + localHydro.padRatio * 2)) * localHydro.gridW - 0.5;
+        const carve = sampleBilinearScalar(localHydro.valleyCarve, localHydro.gridW, localHydro.gridH, hxF, hyF);
         if (carve > 0 && h > 2) {
           h = Math.max(2, h - carve * 0.7);
         }
-        const lm = sampleBilinearScalar(localHydro.lakeMask, localHydro.gridN, localHydro.gridN, hxF, hyF);
+        const lm = sampleBilinearScalar(localHydro.lakeMask, localHydro.gridW, localHydro.gridH, hxF, hyF);
         if (h >= 0 && lm > 0.36) {
           lakeCov[idx] = Math.max(0, Math.min(1, (lm - 0.38) / 0.16));
           if (lm >= 0.46) {
-            const hxN = Math.max(0, Math.min(localHydro.gridN - 1, Math.round(hxF)));
-            const hyN = Math.max(0, Math.min(localHydro.gridN - 1, Math.round(hyF)));
+            const hxN = Math.max(0, Math.min(localHydro.gridW - 1, Math.round(hxF)));
+            const hyN = Math.max(0, Math.min(localHydro.gridH - 1, Math.round(hyF)));
             waterBodyType[idx] =
-              localHydro.lakeKind[hyN * localHydro.gridN + hxN] || WATER_BODY_FRESHWATER_LAKE;
+              localHydro.lakeKind[hyN * localHydro.gridW + hxN] || WATER_BODY_FRESHWATER_LAKE;
           }
         }
       } else {
@@ -1015,7 +1010,7 @@ export function renderRegionalViewport(
     viewWidthKm < 140 ? 100 : viewWidthKm < 450 ? 200 : viewWidthKm < 1400 ? 500 : 0;
 
   for (let py = 0; py < height; py++) {
-    const my = Math.max(0.0005, Math.min(0.9995, minMy + ((py + 0.5) / height) * span));
+    const my = Math.max(0.0005, Math.min(0.9995, minMy + ((py + 0.5) / height) * spanY));
     const lat = 2 * Math.atan(Math.exp((0.5 - my) * TWO_PI)) - HALF_PI;
     const absLatDeg = Math.abs((lat * 180) / Math.PI);
     const fy = ((HALF_PI - lat) / Math.PI) * bh - 0.5;
@@ -1360,7 +1355,7 @@ export function renderRegionalViewport(
   const riverPolylines = shouldDrawRivers
     ? localHydro
       ? localHydro.polylines
-      : extractGlobalRiverPolylinesForViewport(ctx, viewport)
+      : extractGlobalRiverPolylinesForViewport(ctx, viewport, aspect)
     : [];
 
   return {
@@ -1404,7 +1399,7 @@ export function compositeRegionalCanvas(
   img.data.set(result.rgba);
   ctx.putImageData(img, 0, 0);
 
-  const scaleFactor = width / 1000;
+  const scaleFactor = Math.min(width, height) / 960;
   const isLightTheme = layer === "atlas" || layer === "political";
 
   // 1. 滑らか河川ベクター描画
@@ -1519,13 +1514,15 @@ function drawAdaptiveMercatorGraticule(
   isLightTheme: boolean,
   scaleFactor: number
 ): void {
-  const span = 1 / viewport.zoom;
-  const minMx = viewport.centerX - span * 0.5;
-  const maxMx = viewport.centerX + span * 0.5;
-  const minMy = Math.max(0.001, viewport.centerY - span * 0.5);
-  const maxMy = Math.min(0.999, viewport.centerY + span * 0.5);
+  const aspect = width / Math.max(1, height);
+  const spanY = 1 / viewport.zoom;
+  const spanX = spanY * aspect;
+  const minMx = viewport.centerX - spanX * 0.5;
+  const maxMx = viewport.centerX + spanX * 0.5;
+  const minMy = Math.max(0.001, viewport.centerY - spanY * 0.5);
+  const maxMy = Math.min(0.999, viewport.centerY + spanY * 0.5);
 
-  const spanLonDeg = span * 360;
+  const spanLonDeg = spanX * 360;
   const stepDeg = pickGraticuleStepDeg(spanLonDeg);
   const minLonDeg = minMx * 360 - 180;
   const maxLonDeg = maxMx * 360 - 180;
@@ -1544,7 +1541,7 @@ function drawAdaptiveMercatorGraticule(
   const startLon = Math.ceil(minLonDeg / stepDeg) * stepDeg;
   for (let lonDeg = startLon; lonDeg <= maxLonDeg + 1e-6; lonDeg += stepDeg) {
     const mx = (lonDeg + 180) / 360;
-    const x = ((mx - minMx) / span) * width;
+    const x = ((mx - minMx) / spanX) * width;
     if (x < 0 || x > width) continue;
     ctx.strokeStyle = lineCol;
     ctx.beginPath();
@@ -1563,7 +1560,7 @@ function drawAdaptiveMercatorGraticule(
   for (let latDeg = startLat; latDeg <= topLatDeg + 1e-6; latDeg += stepDeg) {
     if (Math.abs(latDeg) > 84) continue;
     const [, my] = lonLatToMercatorNorm(0, (latDeg * Math.PI) / 180);
-    const y = ((my - minMy) / span) * height;
+    const y = ((my - minMy) / spanY) * height;
     if (y < 0 || y > height) continue;
     ctx.strokeStyle = Math.abs(latDeg) < 1e-4 ? eqCol : lineCol;
     ctx.beginPath();
@@ -1625,16 +1622,17 @@ function generateLocalVillagesForViewport(
   const { width, height, viewport, viewWidthKm, elevation, waterBodyType } = result;
   if (viewWidthKm > 650) return [];
 
-  // ズーム段階に応じた量子化セル分割数（幅 150 km なら 1 セル約 25 km）
+  const aspect = width / Math.max(1, height);
   const cellDiv = viewWidthKm < 190 ? 1536 : 512;
-  const span = 1 / viewport.zoom;
-  const minMx = viewport.centerX - span * 0.5;
-  const minMy = viewport.centerY - span * 0.5;
+  const spanY = 1 / viewport.zoom;
+  const spanX = spanY * aspect;
+  const minMx = viewport.centerX - spanX * 0.5;
+  const minMy = viewport.centerY - spanY * 0.5;
 
   const gxMin = Math.floor(minMx * cellDiv);
-  const gxMax = Math.floor((minMx + span) * cellDiv);
+  const gxMax = Math.floor((minMx + spanX) * cellDiv);
   const gyMin = Math.max(0, Math.floor(minMy * cellDiv));
-  const gyMax = Math.min(cellDiv - 1, Math.floor((minMy + span) * cellDiv));
+  const gyMax = Math.min(cellDiv - 1, Math.floor((minMy + spanY) * cellDiv));
 
   const villages: LocalVillage[] = [];
   const used = new Set<string>();
@@ -1643,11 +1641,10 @@ function generateLocalVillagesForViewport(
     for (let cx = gxMin; cx <= gxMax; cx++) {
       const wrappedCx = ((cx % cellDiv) + cellDiv) % cellDiv;
       const cellRng = new SeededRng(`${world.params.seed}:v:${cellDiv}:${wrappedCx}:${cy}`);
-      // セル内で決定論的に配置座標を決定
       const mx = (cx + 0.18 + cellRng.next() * 0.64) / cellDiv;
       const my = (cy + 0.18 + cellRng.next() * 0.64) / cellDiv;
-      const nx = (mx - minMx) / span;
-      const ny = (my - minMy) / span;
+      const nx = (mx - minMx) / spanX;
+      const ny = (my - minMy) / spanY;
       if (nx < 0.03 || nx > 0.97 || ny < 0.03 || ny > 0.97) continue;
 
       const px = Math.max(2, Math.min(width - 3, Math.floor(nx * width)));
@@ -1714,23 +1711,23 @@ function drawRegionalHumanOverlay(
   scaleFactor: number
 ): void {
   const { width, height, viewport, viewWidthKm } = result;
-  const span = 1 / viewport.zoom;
-  const minMx = viewport.centerX - span * 0.5;
-  const minMy = viewport.centerY - span * 0.5;
+  const aspect = width / Math.max(1, height);
+  const spanY = 1 / viewport.zoom;
+  const spanX = spanY * aspect;
+  const minMx = viewport.centerX - spanX * 0.5;
+  const minMy = viewport.centerY - spanY * 0.5;
+  const maxWrap = Math.ceil(spanX * 0.5 + 0.55);
 
-  const projectToView = (lon: number, lat: number): [number, number] => {
+  const projectWithShift = (lon: number, lat: number, shift: number): [number, number] => {
     const [mxRaw, my] = lonLatToMercatorNorm(lon, lat);
-    let dx = mxRaw - viewport.centerX;
-    if (dx > 0.5) dx -= 1;
-    if (dx < -0.5) dx += 1;
-    return [((viewport.centerX + dx - minMx) / span) * width, ((my - minMy) / span) * height];
+    return [((mxRaw + shift - minMx) / spanX) * width, ((my - minMy) / spanY) * height];
   };
 
   ctx.save();
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
 
-  // 1. 帆船航路・地方街道・帝国街道の描画
+  // 1. 帆船航路・地方街道・帝国街道の描画（ワイド画面の東西折り返しコピーにも対応）
   const showPostRoads = viewWidthKm < 7500;
   for (let i = 0; i < world.routes.length; i++) {
     const route = world.routes[i];
@@ -1739,90 +1736,89 @@ function drawRegionalHumanOverlay(
     const count = pts.length / 2;
     if (count < 2) continue;
 
-    // ビューポート交差の簡易チェック＆座標変換（画面座標の折り返しジャンプを確実に分割）
-    const chunks: number[][] = [];
-    let cur: number[] = [];
-    let prevX = 0;
-    let prevY = 0;
-    let touchesView = false;
+    for (let shift = -maxWrap; shift <= maxWrap; shift++) {
+      const chunks: number[][] = [];
+      let cur: number[] = [];
+      let prevX = 0;
+      let prevY = 0;
+      let touchesView = false;
 
-    for (let k = 0; k < count; k++) {
-      const lon = pts[k * 2];
-      const lat = pts[k * 2 + 1];
-      const [x, y] = projectToView(lon, lat);
-      if (
-        cur.length > 0 &&
-        (Math.abs(x - prevX) > width * 0.42 || Math.abs(y - prevY) > height * 0.42)
-      ) {
-        if (cur.length >= 4) chunks.push(cur);
-        cur = [];
+      for (let k = 0; k < count; k++) {
+        const lon = pts[k * 2];
+        const lat = pts[k * 2 + 1];
+        const [x, y] = projectWithShift(lon, lat, shift);
+        if (
+          cur.length > 0 &&
+          (Math.abs(x - prevX) > width * 0.35 || Math.abs(y - prevY) > height * 0.42)
+        ) {
+          if (cur.length >= 4) chunks.push(cur);
+          cur = [];
+        }
+        if (x >= -width * 0.15 && x <= width * 1.15 && y >= -height * 0.15 && y <= height * 1.15) {
+          touchesView = true;
+        }
+        cur.push(x, y);
+        prevX = x;
+        prevY = y;
       }
-      if (x >= -width * 0.15 && x <= width * 1.15 && y >= -height * 0.15 && y <= height * 1.15) {
-        touchesView = true;
-      }
-      cur.push(x, y);
-      prevX = x;
-      prevY = y;
-    }
-    if (cur.length >= 4) chunks.push(cur);
-    if (!touchesView || chunks.length === 0) continue;
+      if (cur.length >= 4) chunks.push(cur);
+      if (!touchesView || chunks.length === 0) continue;
 
-    for (let c = 0; c < chunks.length; c++) {
-      const smooth = smooth2DPath(chunks[c]);
-      const sc = smooth.length / 2;
+      for (let c = 0; c < chunks.length; c++) {
+        const smooth = smooth2DPath(chunks[c]);
+        const sc = smooth.length / 2;
 
-      if (route.kind === "sea_lane") {
-        ctx.setLineDash([6 * scaleFactor, 5 * scaleFactor]);
-        ctx.strokeStyle = isLightTheme
-          ? "rgba(44, 106, 158, 0.48)"
-          : "rgba(164, 220, 255, 0.44)";
-        ctx.lineWidth = (viewWidthKm < 2000 ? 1.5 : 1.15) * scaleFactor;
-        ctx.beginPath();
-        ctx.moveTo(smooth[0], smooth[1]);
-        for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
-        ctx.stroke();
-      } else if (route.kind === "imperial_road") {
-        ctx.setLineDash([]);
-        const roadW = (viewWidthKm < 600 ? 2.8 : viewWidthKm < 3000 ? 2.1 : 1.4) * scaleFactor;
-        // 外縁ケース線 + 帝国街道の暖色コア（Googleマップ幹線＋19世紀街道の視認性）
-        ctx.strokeStyle = isLightTheme
-          ? "rgba(255, 252, 244, 0.88)"
-          : "rgba(18, 22, 30, 0.72)";
-        ctx.lineWidth = roadW + 1.5 * scaleFactor;
-        ctx.beginPath();
-        ctx.moveTo(smooth[0], smooth[1]);
-        for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
-        ctx.stroke();
+        if (route.kind === "sea_lane") {
+          ctx.setLineDash([6 * scaleFactor, 5 * scaleFactor]);
+          ctx.strokeStyle = isLightTheme
+            ? "rgba(44, 106, 158, 0.48)"
+            : "rgba(164, 220, 255, 0.44)";
+          ctx.lineWidth = (viewWidthKm < 2000 ? 1.5 : 1.15) * scaleFactor;
+          ctx.beginPath();
+          ctx.moveTo(smooth[0], smooth[1]);
+          for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
+          ctx.stroke();
+        } else if (route.kind === "imperial_road") {
+          ctx.setLineDash([]);
+          const roadW = (viewWidthKm < 600 ? 2.8 : viewWidthKm < 3000 ? 2.1 : 1.4) * scaleFactor;
+          ctx.strokeStyle = isLightTheme
+            ? "rgba(255, 252, 244, 0.88)"
+            : "rgba(18, 22, 30, 0.72)";
+          ctx.lineWidth = roadW + 1.5 * scaleFactor;
+          ctx.beginPath();
+          ctx.moveTo(smooth[0], smooth[1]);
+          for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
+          ctx.stroke();
 
-        ctx.strokeStyle = isLightTheme
-          ? "rgba(196, 108, 62, 0.88)"
-          : "rgba(244, 186, 106, 0.86)";
-        ctx.lineWidth = roadW;
-        ctx.beginPath();
-        ctx.moveTo(smooth[0], smooth[1]);
-        for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
-        ctx.stroke();
-      } else {
-        // 地方街道・郵便馬車道
-        ctx.setLineDash([]);
-        const roadW = (viewWidthKm < 600 ? 1.7 : 1.15) * scaleFactor;
-        ctx.strokeStyle = isLightTheme
-          ? "rgba(255, 255, 255, 0.75)"
-          : "rgba(16, 20, 28, 0.55)";
-        ctx.lineWidth = roadW + 1.1 * scaleFactor;
-        ctx.beginPath();
-        ctx.moveTo(smooth[0], smooth[1]);
-        for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
-        ctx.stroke();
+          ctx.strokeStyle = isLightTheme
+            ? "rgba(196, 108, 62, 0.88)"
+            : "rgba(244, 186, 106, 0.86)";
+          ctx.lineWidth = roadW;
+          ctx.beginPath();
+          ctx.moveTo(smooth[0], smooth[1]);
+          for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
+          ctx.stroke();
+        } else {
+          ctx.setLineDash([]);
+          const roadW = (viewWidthKm < 600 ? 1.7 : 1.15) * scaleFactor;
+          ctx.strokeStyle = isLightTheme
+            ? "rgba(255, 255, 255, 0.75)"
+            : "rgba(16, 20, 28, 0.55)";
+          ctx.lineWidth = roadW + 1.1 * scaleFactor;
+          ctx.beginPath();
+          ctx.moveTo(smooth[0], smooth[1]);
+          for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
+          ctx.stroke();
 
-        ctx.strokeStyle = isLightTheme
-          ? "rgba(162, 132, 92, 0.76)"
-          : "rgba(222, 206, 162, 0.72)";
-        ctx.lineWidth = roadW;
-        ctx.beginPath();
-        ctx.moveTo(smooth[0], smooth[1]);
-        for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
-        ctx.stroke();
+          ctx.strokeStyle = isLightTheme
+            ? "rgba(162, 132, 92, 0.76)"
+            : "rgba(222, 206, 162, 0.72)";
+          ctx.lineWidth = roadW;
+          ctx.beginPath();
+          ctx.moveTo(smooth[0], smooth[1]);
+          for (let k = 1; k < sc; k++) ctx.lineTo(smooth[k * 2], smooth[k * 2 + 1]);
+          ctx.stroke();
+        }
       }
     }
   }
@@ -1914,26 +1910,28 @@ function drawRegionalHumanOverlay(
   const primaryText = isLightTheme ? "#1d2c3c" : "#f2f6fc";
   const secondaryText = isLightTheme ? "#35495e" : "#d6e4f8";
 
-  // 4. 国家名ラベル（全球〜広域ズームで大きく品格ある表示）
+  // 4. 国家名ラベル（全球〜広域ズームで大きく品格ある表示・ワイド折り返し対応）
   if (viewWidthKm > 300) {
     const realmFontPx = Math.round((viewWidthKm > 8000 ? 13 : 16) * scaleFactor);
     const realmFont = `700 ${realmFontPx}px "Yu Gothic UI", "Hiragino Sans", system-ui, sans-serif`;
     for (let i = 0; i < world.realms.length; i++) {
       const realm = world.realms[i];
       if (realm.landVertices < 80) continue;
-      const [rx, ry] = projectToView(realm.centerLon, realm.centerLat);
-      if (rx < 0 || rx > width || ry < 0 || ry > height) continue;
-      tryPlaceLabel(
-        realm.name,
-        rx,
-        ry,
-        realmFont,
-        isLightTheme ? "#2c2233" : "#fff5dc",
-        labelHalo,
-        3.8 * scaleFactor,
-        "center",
-        5 * scaleFactor
-      );
+      for (let shift = -maxWrap; shift <= maxWrap; shift++) {
+        const [rx, ry] = projectWithShift(realm.centerLon, realm.centerLat, shift);
+        if (rx < 0 || rx > width || ry < 0 || ry > height) continue;
+        tryPlaceLabel(
+          realm.name,
+          rx,
+          ry,
+          realmFont,
+          isLightTheme ? "#2c2233" : "#fff5dc",
+          labelHalo,
+          3.8 * scaleFactor,
+          "center",
+          5 * scaleFactor
+        );
+      }
     }
   }
 
@@ -1941,7 +1939,6 @@ function drawRegionalHumanOverlay(
   const showMajorCities = viewWidthKm < 9000;
   const showTowns = viewWidthKm < 3200;
 
-  // 重要度順（首都 -> 主要港湾/要塞/都市 -> 宿場町）で描画・ラベル配置
   const priorityOrder: Record<string, number> = {
     capital: 0,
     port: 1,
@@ -1958,123 +1955,121 @@ function drawRegionalHumanOverlay(
     if (s.kind === "town" && !showTowns) continue;
     if (s.kind !== "capital" && s.kind !== "town" && !showMajorCities) continue;
 
-    const [x, y] = projectToView(s.lon, s.lat);
-    if (x < -12 || x > width + 12 || y < -12 || y > height + 12) continue;
+    for (let shift = -maxWrap; shift <= maxWrap; shift++) {
+      const [x, y] = projectWithShift(s.lon, s.lat, shift);
+      if (x < -12 || x > width + 12 || y < -12 || y > height + 12) continue;
 
-    if (s.kind === "capital") {
-      // 帝都・王都: 紅色の二重丸マーカー
-      ctx.fillStyle = "#ffffff";
-      ctx.strokeStyle = "#b82e2e";
-      ctx.lineWidth = 1.8 * scaleFactor;
-      ctx.beginPath();
-      ctx.arc(x, y, 4.8 * scaleFactor, 0, TWO_PI);
-      ctx.fill();
-      ctx.stroke();
+      if (s.kind === "capital") {
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = "#b82e2e";
+        ctx.lineWidth = 1.8 * scaleFactor;
+        ctx.beginPath();
+        ctx.arc(x, y, 4.8 * scaleFactor, 0, TWO_PI);
+        ctx.fill();
+        ctx.stroke();
 
-      ctx.fillStyle = "#c83232";
-      ctx.beginPath();
-      ctx.arc(x, y, 2.4 * scaleFactor, 0, TWO_PI);
-      ctx.fill();
+        ctx.fillStyle = "#c83232";
+        ctx.beginPath();
+        ctx.arc(x, y, 2.4 * scaleFactor, 0, TWO_PI);
+        ctx.fill();
 
-      const font = `700 ${Math.round(12.5 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
-      tryPlaceLabel(
-        s.name,
-        x + 8 * scaleFactor,
-        y,
-        font,
-        isLightTheme ? "#7a1b1b" : "#ffd6d6",
-        labelHalo,
-        3.2 * scaleFactor,
-        "left"
-      );
-    } else if (s.kind === "fortress") {
-      // 要塞都市: ヴォーバン星形要塞を意識した菱形マーカー
-      const sz = 4.2 * scaleFactor;
-      ctx.fillStyle = "#5a4838";
-      ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = 1.4 * scaleFactor;
-      ctx.beginPath();
-      ctx.moveTo(x, y - sz);
-      ctx.lineTo(x + sz, y);
-      ctx.lineTo(x, y + sz);
-      ctx.lineTo(x - sz, y);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
+        const font = `700 ${Math.round(12.5 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
+        tryPlaceLabel(
+          s.name,
+          x + 8 * scaleFactor,
+          y,
+          font,
+          isLightTheme ? "#7a1b1b" : "#ffd6d6",
+          labelHalo,
+          3.2 * scaleFactor,
+          "left"
+        );
+      } else if (s.kind === "fortress") {
+        const sz = 4.2 * scaleFactor;
+        ctx.fillStyle = "#5a4838";
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.4 * scaleFactor;
+        ctx.beginPath();
+        ctx.moveTo(x, y - sz);
+        ctx.lineTo(x + sz, y);
+        ctx.lineTo(x, y + sz);
+        ctx.lineTo(x - sz, y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
 
-      const font = `600 ${Math.round(11 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
-      tryPlaceLabel(
-        `${s.name}要塞`,
-        x + 7 * scaleFactor,
-        y,
-        font,
-        primaryText,
-        labelHalo,
-        2.8 * scaleFactor,
-        "left"
-      );
-    } else if (s.kind === "port") {
-      // 主要港湾都市: 濃紺のリングマーカー
-      ctx.fillStyle = "#e8f4fc";
-      ctx.strokeStyle = "#1d5b8c";
-      ctx.lineWidth = 1.8 * scaleFactor;
-      ctx.beginPath();
-      ctx.arc(x, y, 3.8 * scaleFactor, 0, TWO_PI);
-      ctx.fill();
-      ctx.stroke();
+        const font = `600 ${Math.round(11 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
+        tryPlaceLabel(
+          `${s.name}要塞`,
+          x + 7 * scaleFactor,
+          y,
+          font,
+          primaryText,
+          labelHalo,
+          2.8 * scaleFactor,
+          "left"
+        );
+      } else if (s.kind === "port") {
+        ctx.fillStyle = "#e8f4fc";
+        ctx.strokeStyle = "#1d5b8c";
+        ctx.lineWidth = 1.8 * scaleFactor;
+        ctx.beginPath();
+        ctx.arc(x, y, 3.8 * scaleFactor, 0, TWO_PI);
+        ctx.fill();
+        ctx.stroke();
 
-      const font = `600 ${Math.round(11.5 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
-      tryPlaceLabel(
-        s.name,
-        x + 7 * scaleFactor,
-        y,
-        font,
-        isLightTheme ? "#16466c" : "#cfeaff",
-        labelHalo,
-        2.8 * scaleFactor,
-        "left"
-      );
-    } else if (s.kind === "city") {
-      ctx.fillStyle = "#ffffff";
-      ctx.strokeStyle = "#334155";
-      ctx.lineWidth = 1.6 * scaleFactor;
-      ctx.beginPath();
-      ctx.arc(x, y, 3.5 * scaleFactor, 0, TWO_PI);
-      ctx.fill();
-      ctx.stroke();
+        const font = `600 ${Math.round(11.5 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
+        tryPlaceLabel(
+          s.name,
+          x + 7 * scaleFactor,
+          y,
+          font,
+          isLightTheme ? "#16466c" : "#cfeaff",
+          labelHalo,
+          2.8 * scaleFactor,
+          "left"
+        );
+      } else if (s.kind === "city") {
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = "#334155";
+        ctx.lineWidth = 1.6 * scaleFactor;
+        ctx.beginPath();
+        ctx.arc(x, y, 3.5 * scaleFactor, 0, TWO_PI);
+        ctx.fill();
+        ctx.stroke();
 
-      const font = `600 ${Math.round(11 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
-      tryPlaceLabel(
-        s.name,
-        x + 7 * scaleFactor,
-        y,
-        font,
-        primaryText,
-        labelHalo,
-        2.8 * scaleFactor,
-        "left"
-      );
-    } else {
-      // 地方の宿場町
-      ctx.fillStyle = "#ffffff";
-      ctx.strokeStyle = "#5b697a";
-      ctx.lineWidth = 1.2 * scaleFactor;
-      ctx.beginPath();
-      ctx.arc(x, y, 2.6 * scaleFactor, 0, TWO_PI);
-      ctx.fill();
-      ctx.stroke();
+        const font = `600 ${Math.round(11 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
+        tryPlaceLabel(
+          s.name,
+          x + 7 * scaleFactor,
+          y,
+          font,
+          primaryText,
+          labelHalo,
+          2.8 * scaleFactor,
+          "left"
+        );
+      } else {
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = "#5b697a";
+        ctx.lineWidth = 1.2 * scaleFactor;
+        ctx.beginPath();
+        ctx.arc(x, y, 2.6 * scaleFactor, 0, TWO_PI);
+        ctx.fill();
+        ctx.stroke();
 
-      const font = `500 ${Math.round(10.5 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
-      tryPlaceLabel(
-        s.name,
-        x + 6 * scaleFactor,
-        y,
-        font,
-        secondaryText,
-        labelHalo,
-        2.5 * scaleFactor,
-        "left"
-      );
+        const font = `500 ${Math.round(10.5 * scaleFactor)}px "Yu Gothic UI", system-ui, sans-serif`;
+        tryPlaceLabel(
+          s.name,
+          x + 6 * scaleFactor,
+          y,
+          font,
+          secondaryText,
+          labelHalo,
+          2.5 * scaleFactor,
+          "left"
+        );
+      }
     }
   }
 
@@ -2118,9 +2113,12 @@ function drawMercatorPlateArrows(
   height: number,
   scaleFactor: number
 ): void {
-  const span = 1 / viewport.zoom;
-  const minMx = viewport.centerX - span * 0.5;
-  const minMy = viewport.centerY - span * 0.5;
+  const aspect = width / Math.max(1, height);
+  const spanY = 1 / viewport.zoom;
+  const spanX = spanY * aspect;
+  const minMx = viewport.centerX - spanX * 0.5;
+  const minMy = viewport.centerY - spanY * 0.5;
+  const maxWrap = Math.ceil(spanX * 0.5 + 0.55);
   ctx.save();
 
   for (const plate of world.plates) {
@@ -2134,12 +2132,8 @@ function drawMercatorPlateArrows(
     if (Math.abs(lat) > 1.38) continue;
 
     const [mxRaw, my] = lonLatToMercatorNorm(lon, lat);
-    let dx = mxRaw - viewport.centerX;
-    if (dx > 0.5) dx -= 1;
-    if (dx < -0.5) dx += 1;
-    const x = ((viewport.centerX + dx - minMx) / span) * width;
-    const y = ((my - minMy) / span) * height;
-    if (x < -40 || x > width + 40 || y < -40 || y > height + 40) continue;
+    const y = ((my - minMy) / spanY) * height;
+    if (y < -40 || y > height + 40) continue;
 
     const wx = plate.eulerAxis[0] * plate.angularSpeed;
     const wy = plate.eulerAxis[1] * plate.angularSpeed;
@@ -2151,14 +2145,18 @@ function drawMercatorPlateArrows(
     const vNorth = -Math.sin(lat) * Math.cos(lon) * vx + Math.cos(lat) * vy - Math.sin(lat) * Math.sin(lon) * vz;
     if (Math.hypot(vEast, vNorth) < 0.05) continue;
 
-    ctx.strokeStyle = isMicro ? "rgba(255,255,255,0.62)" : "rgba(255,255,255,0.94)";
-    ctx.fillStyle = ctx.strokeStyle;
-    ctx.lineWidth = (isMicro ? 1.4 : 2.1) * scaleFactor;
-    const len = (isMicro ? 22 : 38) * scaleFactor;
-    drawSimpleArrow(ctx, x, y, vEast * len, -vNorth * len, (isMicro ? 5 : 7.5) * scaleFactor);
-    if (!isMicro) {
-      ctx.font = `600 ${Math.round(12 * scaleFactor)}px system-ui, sans-serif`;
-      ctx.fillText(`P${plate.id + 1}`, x + 6 * scaleFactor, y - 6 * scaleFactor);
+    for (let shift = -maxWrap; shift <= maxWrap; shift++) {
+      const x = ((mxRaw + shift - minMx) / spanX) * width;
+      if (x < -40 || x > width + 40) continue;
+      ctx.strokeStyle = isMicro ? "rgba(255,255,255,0.62)" : "rgba(255,255,255,0.94)";
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.lineWidth = (isMicro ? 1.4 : 2.1) * scaleFactor;
+      const len = (isMicro ? 22 : 38) * scaleFactor;
+      drawSimpleArrow(ctx, x, y, vEast * len, -vNorth * len, (isMicro ? 5 : 7.5) * scaleFactor);
+      if (!isMicro) {
+        ctx.font = `600 ${Math.round(12 * scaleFactor)}px system-ui, sans-serif`;
+        ctx.fillText(`P${plate.id + 1}`, x + 6 * scaleFactor, y - 6 * scaleFactor);
+      }
     }
   }
   ctx.restore();
@@ -2172,20 +2170,22 @@ function drawMercatorCurrentArrows(
   height: number,
   scaleFactor: number
 ): void {
-  const span = 1 / viewport.zoom;
-  const minMx = viewport.centerX - span * 0.5;
-  const minMy = viewport.centerY - span * 0.5;
+  const aspect = width / Math.max(1, height);
+  const spanY = 1 / viewport.zoom;
+  const spanX = spanY * aspect;
+  const minMx = viewport.centerX - spanX * 0.5;
+  const minMy = viewport.centerY - spanY * 0.5;
   ctx.save();
 
-  const cols = 16;
-  const rows = 16;
+  const rows = 14;
+  const cols = Math.max(12, Math.round(rows * aspect));
   for (let r = 0; r < rows; r++) {
     const py = ((r + 0.5) / rows) * height;
-    const my = minMy + ((r + 0.5) / rows) * span;
+    const my = minMy + ((r + 0.5) / rows) * spanY;
     if (my < 0.02 || my > 0.98) continue;
     for (let c = 0; c < cols; c++) {
       const px = ((c + 0.5) / cols) * width;
-      const mx = wrapUnit(minMx + ((c + 0.5) / cols) * span);
+      const mx = wrapUnit(minMx + ((c + 0.5) / cols) * spanX);
       const { lon, lat } = mercatorNormToLonLat(mx, my);
       const gx = Math.max(0, Math.min(grid.width - 1, Math.floor(((lon + Math.PI) / TWO_PI) * grid.width)));
       const gy = Math.max(0, Math.min(grid.height - 1, Math.floor(((HALF_PI - lat) / Math.PI) * grid.height)));
