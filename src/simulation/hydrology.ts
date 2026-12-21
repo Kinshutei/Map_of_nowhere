@@ -128,7 +128,7 @@ export function simulateHydrologyAndErosion(
       mesh,
       elevation
     );
-    const flux = accumulateFlow(
+    const { flux } = accumulateFlow(
       elevation,
       flowTarget,
       orderDesc,
@@ -152,7 +152,7 @@ export function simulateHydrologyAndErosion(
     mesh,
     elevation
   );
-  const riverFluxM3s = accumulateFlow(
+  const { flux: riverFluxM3s, basinCells } = accumulateFlow(
     elevation,
     flowTarget,
     orderDesc,
@@ -188,9 +188,9 @@ export function simulateHydrologyAndErosion(
     }
   }
 
-  // 河川セグメント抽出（主要河川・支流を流量しきい値で抽出）
-  // 細分割 6（約110kmセル）で約 750 m³/s 以上を大河・主要支流として描画
-  const fluxThreshold = Math.max(450, cellAreaKm2 * 0.068);
+  // 河川セグメント抽出（主要河川・主要支流のみを抽出。短い沿岸単発流出による平行縞を除外）
+  const fluxThreshold = Math.max(580, cellAreaKm2 * 0.14);
+  const minBasinCells = cellAreaKm2 < 5000 ? 5 : 3;
   const segBuf: number[] = [];
   const { longitudes, latitudes } = mesh;
 
@@ -198,6 +198,8 @@ export function simulateHydrologyAndErosion(
     if (elevation[i] < 0) continue;
     const flux = riverFluxM3s[i];
     if (flux < fluxThreshold) continue;
+    // 上流流域が極端に小さい沿岸単発斜面は除外し、連続した水系のみ残す
+    if (basinCells[i] < minBasinCells && flux < fluxThreshold * 2.6) continue;
     const target = flowTarget[i];
     if (target < 0) continue;
     // 湖内部から湖内部への内部エッジは湖面で塗られるため省略し、流入・流出河川だけ描く
@@ -321,20 +323,22 @@ function computePriorityFloodDrainage(
   return { flowTarget, waterSurface, pitDepth, orderDesc };
 }
 
-/** 高標高から低標高へ有効流出を集積し河川流量 (m³/s) を算出 */
+/** 高標高から低標高へ有効流出と上流セル数を集積し河川流量 (m³/s) を算出 */
 function accumulateFlow(
   elevation: Float32Array,
   flowTarget: Int32Array,
   orderDesc: Int32Array,
   cellRunoff: Float32Array,
   channelEvapLoss: Float32Array
-): Float32Array {
+): { flux: Float32Array; basinCells: Uint32Array } {
   const n = elevation.length;
   const flux = new Float32Array(n);
+  const basinCells = new Uint32Array(n);
 
   for (let i = 0; i < n; i++) {
     if (elevation[i] >= 0) {
       flux[i] = cellRunoff[i];
+      basinCells[i] = 1;
     }
   }
 
@@ -346,10 +350,11 @@ function accumulateFlow(
       // 乾燥域を通過する間の蒸発損失を適用しつつ下流へ流す
       const passed = flux[u] * (1 - channelEvapLoss[u]);
       flux[v] += passed;
+      basinCells[v] += basinCells[u];
     }
   }
 
-  return flux;
+  return { flux, basinCells };
 }
 
 /**

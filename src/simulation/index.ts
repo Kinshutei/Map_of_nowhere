@@ -10,7 +10,7 @@ export { createIcosphereMesh } from "./icosphere";
 export { generateTectonics } from "./tectonics";
 export { generateClimate } from "./climate";
 export { simulateHydrologyAndErosion } from "./hydrology";
-export { classifyBiomes, BIOME_LABELS, KOPPEN_LABELS } from "./biome";
+export { classifyBiomes, classifyPointBiome, BIOME_LABELS, KOPPEN_LABELS } from "./biome";
 
 const meshCache = new Map<number, SphericalMesh>();
 

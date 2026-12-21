@@ -5,6 +5,7 @@ import {
   type WorldTectonicsData,
 } from "./simulation";
 import {
+  inspectGeoPoint,
   inspectMapPoint,
   renderMapToCanvas,
   type BakedMapGrid,
@@ -13,6 +14,18 @@ import {
   type PointInspection,
 } from "./renderer/mapRenderer";
 import {
+  clampMercatorCenterY,
+  computeMercatorViewWidthKm,
+  DEFAULT_MERCATOR_VIEW,
+  mercatorNormToLonLat,
+  wrapUnit,
+  type MercatorViewport,
+} from "./renderer/projections";
+import {
+  compositeRegionalCanvas,
+  type RegionalRenderResult,
+} from "./renderer/regionalRenderer";
+import {
   DEFAULT_GLOBE_VIEW,
   GlobeRenderer,
   pickGlobeNormalizedCoord,
@@ -20,12 +33,16 @@ import {
 } from "./renderer/globeRenderer";
 import type {
   WorkerGenerateRequest,
+  WorkerRenderRegionRequest,
   WorkerResponseMessage,
 } from "./worker/simulationWorker";
 
 const MAP_WIDTH = 2400;
 const MAP_HEIGHT = 1200;
+const REGIONAL_SIZE = 1000;
+const EXPORT_REGIONAL_SIZE = 2400;
 const GLOBE_SIZE = 1200;
+const MAX_MERCATOR_ZOOM = 500.0;
 
 interface Map2DViewState {
   zoom: number;
@@ -42,6 +59,7 @@ const DEFAULT_MAP_2D_VIEW: Map2DViewState = {
 type ViewMode = "2d" | "3d";
 
 const LAYER_OPTIONS: ReadonlyArray<{ id: MapLayer; label: string }> = [
+  { id: "atlas", label: "地図アプリ風" },
   { id: "satellite", label: "衛星・植生" },
   { id: "biome", label: "バイオーム" },
   { id: "terrain", label: "自然地形" },
@@ -55,7 +73,8 @@ const LAYER_OPTIONS: ReadonlyArray<{ id: MapLayer; label: string }> = [
 ];
 
 const PROJECTION_OPTIONS: ReadonlyArray<{ id: MapProjection; label: string }> = [
-  { id: "natural-earth", label: "ナチュラルアース図法（推奨）" },
+  { id: "mercator", label: "詳細ズーム（Webメルカトル・推奨）" },
+  { id: "natural-earth", label: "ナチュラルアース図法（全球一覧）" },
   { id: "mollweide", label: "モルワイデ図法（正積楕円）" },
   { id: "equirectangular", label: "正距円筒図法（長方形）" },
 ];
@@ -72,13 +91,23 @@ function wrapAngleRad(rad: number): number {
   return a - Math.PI;
 }
 
+function formatWidthKm(km: number): string {
+  if (km >= 1000) return `約 ${Math.round(km).toLocaleString()} km`;
+  if (km >= 100) return `約 ${Math.round(km)} km`;
+  return `約 ${km.toFixed(1)} km`;
+}
+
 export function App() {
   const [params, setParams] = useState<TectonicsParams>(DEFAULT_TECTONICS_PARAMS);
   const [viewMode, setViewMode] = useState<ViewMode>("2d");
-  const [projection, setProjection] = useState<MapProjection>("natural-earth");
-  const [layer, setLayer] = useState<MapLayer>("satellite");
+  const [projection, setProjection] = useState<MapProjection>("mercator");
+  const [layer, setLayer] = useState<MapLayer>("atlas");
   const [showGraticule, setShowGraticule] = useState(true);
   const [showHydrology, setShowHydrology] = useState(true);
+  const [mercatorView, setMercatorView] = useState<MercatorViewport>(DEFAULT_MERCATOR_VIEW);
+  const [renderedMercatorView, setRenderedMercatorView] = useState<MercatorViewport | null>(null);
+  const [isRenderingRegion, setIsRenderingRegion] = useState(false);
+  const [isExportingPng, setIsExportingPng] = useState(false);
   const [map2DView, setMap2DView] = useState<Map2DViewState>(DEFAULT_MAP_2D_VIEW);
   const [isDragging2D, setIsDragging2D] = useState(false);
   const [globeView, setGlobeView] = useState<GlobeViewState>(DEFAULT_GLOBE_VIEW);
@@ -94,12 +123,21 @@ export function App() {
 
   const workerRef = useRef<Worker | null>(null);
   const requestIdRef = useRef(0);
+  const regionRenderIdRef = useRef(0);
+  const exportRenderIdRef = useRef(0);
+  const regionDebounceRef = useRef<number | null>(null);
+  const regionalResultRef = useRef<RegionalRenderResult | null>(null);
+  const worldRef = useRef<WorldTectonicsData | null>(null);
+  const gridRef = useRef<BakedMapGrid | null>(null);
+  const mercatorViewRef = useRef<MercatorViewport>(DEFAULT_MERCATOR_VIEW);
+
   const mapFrameRef = useRef<HTMLDivElement | null>(null);
   const mapCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const globeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const globeTexCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const globeRendererRef = useRef<GlobeRenderer | null>(null);
   const globeViewRef = useRef<GlobeViewState>(DEFAULT_GLOBE_VIEW);
+
   const drag2DRef = useRef<{
     pointerId: number;
     lastX: number;
@@ -110,6 +148,49 @@ export function App() {
     lastX: number;
     lastY: number;
   } | null>(null);
+
+  useEffect(() => {
+    worldRef.current = world;
+  }, [world]);
+  useEffect(() => {
+    gridRef.current = grid;
+  }, [grid]);
+  useEffect(() => {
+    mercatorViewRef.current = mercatorView;
+  }, [mercatorView]);
+
+  const requestRegionRender = useCallback(
+    (
+      vp: MercatorViewport,
+      targetLayer: MapLayer,
+      hydro: boolean,
+      grat: boolean,
+      size = REGIONAL_SIZE,
+      isExport = false
+    ) => {
+      if (!workerRef.current || !worldRef.current) return;
+      const renderId = ++regionRenderIdRef.current;
+      if (isExport) {
+        exportRenderIdRef.current = renderId;
+        setIsExportingPng(true);
+      } else {
+        setIsRenderingRegion(true);
+      }
+      const req: WorkerRenderRegionRequest = {
+        type: "renderRegion",
+        renderId,
+        viewport: vp,
+        width: size,
+        height: size,
+        layer: targetLayer,
+        showHydrology: hydro,
+        showGraticule: grat,
+        isExport,
+      };
+      workerRef.current.postMessage(req);
+    },
+    []
+  );
 
   const runSimulation = useCallback((nextParams: TectonicsParams) => {
     if (!workerRef.current) return;
@@ -138,31 +219,72 @@ export function App() {
 
     worker.onmessage = (event: MessageEvent<WorkerResponseMessage>) => {
       const msg = event.data;
-      if (msg.requestId !== requestIdRef.current) return;
 
       if (msg.type === "progress") {
+        if (msg.requestId !== requestIdRef.current) return;
         setProgressStage(msg.stage);
         setProgressValue(msg.progress);
       } else if (msg.type === "result") {
+        if (msg.requestId !== requestIdRef.current) return;
+        worldRef.current = msg.data;
+        gridRef.current = msg.grid;
+        regionalResultRef.current = null;
+        setRenderedMercatorView(null);
         setWorld(msg.data);
         setGrid(msg.grid);
         setIsGenerating(false);
         setProgressStage("完了");
         setProgressValue(1);
+      } else if (msg.type === "regionResult") {
+        const w = worldRef.current;
+        const g = gridRef.current;
+        if (!w || !g) return;
+
+        if (msg.isExport) {
+          if (msg.renderId !== exportRenderIdRef.current) return;
+          const off = document.createElement("canvas");
+          off.width = msg.result.width;
+          off.height = msg.result.height;
+          compositeRegionalCanvas(off, msg.result, w, g);
+          const safeSeed = (w.params.seed || "world").replace(/[^a-zA-Z0-9_-]/g, "_");
+          const zTag = `z${msg.result.viewport.zoom.toFixed(0)}x`;
+          const link = document.createElement("a");
+          link.download = `map-of-nowhere_${safeSeed}_${msg.result.layer}_${zTag}_${msg.result.width}px.png`;
+          link.href = off.toDataURL("image/png");
+          link.click();
+          setIsExportingPng(false);
+          return;
+        }
+
+        if (msg.renderId !== regionRenderIdRef.current) return;
+        regionalResultRef.current = msg.result;
+        setRenderedMercatorView(msg.result.viewport);
+        setIsRenderingRegion(false);
+        if (mapCanvasRef.current) {
+          compositeRegionalCanvas(mapCanvasRef.current, msg.result, w, g);
+        }
       } else if (msg.type === "error") {
+        if (msg.requestId !== undefined && msg.requestId !== requestIdRef.current) return;
         setErrorMessage(msg.message);
         setIsGenerating(false);
+        setIsRenderingRegion(false);
+        setIsExportingPng(false);
       }
     };
 
     worker.onerror = (err) => {
       setErrorMessage(err.message || "Web Worker 実行中にエラーが発生しました。");
       setIsGenerating(false);
+      setIsRenderingRegion(false);
+      setIsExportingPng(false);
     };
 
     runSimulation(DEFAULT_TECTONICS_PARAMS);
 
     return () => {
+      if (regionDebounceRef.current !== null) {
+        window.clearTimeout(regionDebounceRef.current);
+      }
       worker.terminate();
       workerRef.current = null;
     };
@@ -191,12 +313,12 @@ export function App() {
     }
   }, []);
 
-  // 2D 地図と 3D 地球儀テクスチャを描画同期（視点回転時はテクスチャ再生成しない）
+  // 全球 2D 図法と 3D 地球儀テクスチャの描画同期（メルカトルは下の統一 effect で重複なく描画）
   useEffect(() => {
     if (!world || !grid) return;
 
     if (viewMode === "2d") {
-      if (mapCanvasRef.current) {
+      if (projection !== "mercator" && mapCanvasRef.current) {
         renderMapToCanvas(
           mapCanvasRef.current,
           world,
@@ -208,7 +330,6 @@ export function App() {
         );
       }
     } else if (globeTexCanvasRef.current && globeRendererRef.current) {
-      // 3D 球体には常に正距円筒図法テクスチャを生成して転送
       renderMapToCanvas(
         globeTexCanvasRef.current,
         world,
@@ -223,6 +344,48 @@ export function App() {
     }
   }, [world, grid, layer, showGraticule, showHydrology, projection, viewMode]);
 
+  // メルカトル動的 LOD 描画（初回・レイヤー変更は即時、ホイール操作中は 70ms デバウンス）
+  const lastImmediateKeyRef = useRef<string>("");
+  useEffect(() => {
+    if (viewMode !== "2d" || projection !== "mercator" || !world || isDragging2D) {
+      return;
+    }
+    if (regionDebounceRef.current !== null) {
+      window.clearTimeout(regionDebounceRef.current);
+      regionDebounceRef.current = null;
+    }
+
+    const immediateKey = `${world.params.seed}|${world.stats.generationTimeMs}|${layer}|${showHydrology}|${showGraticule}`;
+    const isImmediate = lastImmediateKeyRef.current !== immediateKey;
+    if (isImmediate) {
+      lastImmediateKeyRef.current = immediateKey;
+      requestRegionRender(mercatorView, layer, showHydrology, showGraticule);
+      return;
+    }
+
+    regionDebounceRef.current = window.setTimeout(() => {
+      regionDebounceRef.current = null;
+      requestRegionRender(mercatorView, layer, showHydrology, showGraticule);
+    }, 70);
+
+    return () => {
+      if (regionDebounceRef.current !== null) {
+        window.clearTimeout(regionDebounceRef.current);
+        regionDebounceRef.current = null;
+      }
+    };
+  }, [
+    mercatorView,
+    isDragging2D,
+    viewMode,
+    projection,
+    world,
+    layer,
+    showHydrology,
+    showGraticule,
+    requestRegionRender,
+  ]);
+
   // 3D 地球儀の視点回転・ズーム時のみ軽量 WebGL 再描画
   useEffect(() => {
     globeViewRef.current = globeView;
@@ -236,12 +399,35 @@ export function App() {
     if (!frame) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.16 : 1 / 1.16;
+      const factor = e.deltaY < 0 ? 1.28 : 1 / 1.28;
       if (viewMode === "3d") {
         setGlobeView((prev) => ({
           ...prev,
           zoom: Math.max(0.75, Math.min(5.0, prev.zoom * factor)),
         }));
+      } else if (projection === "mercator") {
+        const rect = frame.getBoundingClientRect();
+        const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+        setMercatorView((prev) => {
+          const nextZoom = Math.max(1.0, Math.min(MAX_MERCATOR_ZOOM, prev.zoom * factor));
+          if (nextZoom <= 1.01) {
+            return DEFAULT_MERCATOR_VIEW;
+          }
+          // カーソル直下の地理座標を固定したまま拡大縮小（Google マップ同様の操作感）
+          const anchorX = prev.centerX + (normX - 0.5) / prev.zoom;
+          const anchorY = prev.centerY + (normY - 0.5) / prev.zoom;
+          const nextCenterX = wrapUnit(anchorX - (normX - 0.5) / nextZoom);
+          const nextCenterY = clampMercatorCenterY(
+            anchorY - (normY - 0.5) / nextZoom,
+            nextZoom
+          );
+          return {
+            centerX: nextCenterX,
+            centerY: nextCenterY,
+            zoom: nextZoom,
+          };
+        });
       } else {
         setMap2DView((prev) => {
           const nextZoom = Math.max(1.0, Math.min(6.0, prev.zoom * factor));
@@ -250,8 +436,8 @@ export function App() {
           }
           const scaleRatio = nextZoom / prev.zoom;
           const rect = frame.getBoundingClientRect();
-          const maxPanX = ((nextZoom - 1) * rect.width) * 0.55;
-          const maxPanY = ((nextZoom - 1) * rect.height) * 0.45;
+          const maxPanX = (nextZoom - 1) * rect.width * 0.55;
+          const maxPanY = (nextZoom - 1) * rect.height * 0.45;
           return {
             zoom: nextZoom,
             panX: Math.max(-maxPanX, Math.min(maxPanX, prev.panX * scaleRatio)),
@@ -262,7 +448,7 @@ export function App() {
     };
     frame.addEventListener("wheel", onWheel, { passive: false });
     return () => frame.removeEventListener("wheel", onWheel);
-  }, [viewMode]);
+  }, [viewMode, projection]);
 
   const handleGenerate = () => {
     runSimulation(params);
@@ -275,9 +461,22 @@ export function App() {
   };
 
   const handleExportPng = () => {
+    if (!world) return;
+    if (viewMode === "2d" && projection === "mercator") {
+      requestRegionRender(
+        mercatorView,
+        layer,
+        showHydrology,
+        showGraticule,
+        EXPORT_REGIONAL_SIZE,
+        true
+      );
+      return;
+    }
+
     const targetCanvas =
       viewMode === "3d" ? globeCanvasRef.current : mapCanvasRef.current;
-    if (!targetCanvas || !world) return;
+    if (!targetCanvas) return;
     const safeSeed = (world.params.seed || "world").replace(/[^a-zA-Z0-9_-]/g, "_");
     const modeTag = viewMode === "3d" ? "3d-globe" : projection;
     const filename = `map-of-nowhere_${safeSeed}_${layer}_${modeTag}.png`;
@@ -288,8 +487,38 @@ export function App() {
     link.click();
   };
 
+  const handleMercatorZoomStep = (mult: number) => {
+    setMercatorView((prev) => {
+      const nextZoom = Math.max(1.0, Math.min(MAX_MERCATOR_ZOOM, prev.zoom * mult));
+      if (nextZoom <= 1.01) return DEFAULT_MERCATOR_VIEW;
+      return {
+        centerX: prev.centerX,
+        centerY: clampMercatorCenterY(prev.centerY, nextZoom),
+        zoom: nextZoom,
+      };
+    });
+  };
+
+  const handleMapDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (projection !== "mercator" || !mapFrameRef.current) return;
+    const rect = mapFrameRef.current.getBoundingClientRect();
+    const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    setMercatorView((prev) => {
+      const nextZoom = Math.min(MAX_MERCATOR_ZOOM, prev.zoom * 2.5);
+      const anchorX = prev.centerX + (normX - 0.5) / prev.zoom;
+      const anchorY = prev.centerY + (normY - 0.5) / prev.zoom;
+      return {
+        centerX: wrapUnit(anchorX - (normX - 0.5) / nextZoom),
+        centerY: clampMercatorCenterY(anchorY - (normY - 0.5) / nextZoom, nextZoom),
+        zoom: nextZoom,
+      };
+    });
+  };
+
   const handleMapPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (map2DView.zoom <= 1.01 || !mapCanvasRef.current) return;
+    if (!mapCanvasRef.current) return;
+    if (projection !== "mercator" && map2DView.zoom <= 1.01) return;
     mapCanvasRef.current.setPointerCapture(e.pointerId);
     drag2DRef.current = {
       pointerId: e.pointerId,
@@ -307,19 +536,70 @@ export function App() {
       drag2DRef.current.lastY = e.clientY;
 
       const frameRect = mapFrameRef.current?.getBoundingClientRect();
-      setMap2DView((prev) => {
-        const maxPanX = frameRect ? ((prev.zoom - 1) * frameRect.width) * 0.55 : 400;
-        const maxPanY = frameRect ? ((prev.zoom - 1) * frameRect.height) * 0.45 : 300;
-        return {
+      if (projection === "mercator") {
+        const fw = frameRect?.width || 700;
+        const fh = frameRect?.height || 700;
+        setMercatorView((prev) => ({
           ...prev,
-          panX: Math.max(-maxPanX, Math.min(maxPanX, prev.panX + dx)),
-          panY: Math.max(-maxPanY, Math.min(maxPanY, prev.panY + dy)),
-        };
-      });
+          centerX: wrapUnit(prev.centerX - dx / (fw * prev.zoom)),
+          centerY: clampMercatorCenterY(
+            prev.centerY - dy / (fh * prev.zoom),
+            prev.zoom
+          ),
+        }));
+      } else {
+        setMap2DView((prev) => {
+          const maxPanX = frameRect ? (prev.zoom - 1) * frameRect.width * 0.55 : 400;
+          const maxPanY = frameRect ? (prev.zoom - 1) * frameRect.height * 0.45 : 300;
+          return {
+            ...prev,
+            panX: Math.max(-maxPanX, Math.min(maxPanX, prev.panX + dx)),
+            panY: Math.max(-maxPanY, Math.min(maxPanY, prev.panY + dy)),
+          };
+        });
+      }
       return;
     }
 
-    if (!world || !grid || !mapCanvasRef.current) return;
+    if (!world || !grid) return;
+
+    if (projection === "mercator") {
+      const frame = mapFrameRef.current;
+      if (!frame) return;
+      const rect = frame.getBoundingClientRect();
+      const normX = (e.clientX - rect.left) / rect.width;
+      const normY = (e.clientY - rect.top) / rect.height;
+      if (normX < 0 || normX > 1 || normY < 0 || normY > 1) {
+        setInspection(null);
+        return;
+      }
+
+      const span = 1 / mercatorView.zoom;
+      const mx = wrapUnit(mercatorView.centerX + (normX - 0.5) * span);
+      const my = mercatorView.centerY + (normY - 0.5) * span;
+      if (my < 0 || my > 1) {
+        setInspection(null);
+        return;
+      }
+      const { lon, lat } = mercatorNormToLonLat(mx, my);
+
+      // 描画済みの詳細標高バッファからピンポイント取得し、画面上の海岸線・山岳と 100% 一致させる
+      let overrides: { elevationMeters?: number; waterBodyType?: number } | undefined;
+      const reg = regionalResultRef.current;
+      if (reg && Math.abs(reg.viewport.zoom - mercatorView.zoom) / mercatorView.zoom < 0.02) {
+        const px = Math.max(0, Math.min(reg.width - 1, Math.floor(normX * reg.width)));
+        const py = Math.max(0, Math.min(reg.height - 1, Math.floor(normY * reg.height)));
+        const idx = py * reg.width + px;
+        overrides = {
+          elevationMeters: reg.elevation[idx],
+          waterBodyType: reg.waterBodyType[idx],
+        };
+      }
+      setInspection(inspectGeoPoint(world, grid, lon, lat, overrides));
+      return;
+    }
+
+    if (!mapCanvasRef.current) return;
     const rect = mapCanvasRef.current.getBoundingClientRect();
     const normX = (e.clientX - rect.left) / rect.width;
     const normY = (e.clientY - rect.top) / rect.height;
@@ -392,6 +672,28 @@ export function App() {
     }
   };
 
+  // メルカトル操作中の滑らかなプレビュー変換（Worker の再描画完了時に自動で scale=1 へ戻る）
+  let mapTransformStyle: string | undefined;
+  if (viewMode === "2d") {
+    if (projection === "mercator") {
+      if (renderedMercatorView) {
+        const s = mercatorView.zoom / renderedMercatorView.zoom;
+        let dMx = renderedMercatorView.centerX - mercatorView.centerX;
+        if (dMx > 0.5) dMx -= 1;
+        if (dMx < -0.5) dMx += 1;
+        const dMy = renderedMercatorView.centerY - mercatorView.centerY;
+        const txPct = dMx * mercatorView.zoom * 100;
+        const tyPct = dMy * mercatorView.zoom * 100;
+        if (Math.abs(s - 1) > 1e-4 || Math.abs(txPct) > 0.01 || Math.abs(tyPct) > 0.01) {
+          mapTransformStyle = `translate(${txPct.toFixed(3)}%, ${tyPct.toFixed(3)}%) scale(${s.toFixed(4)})`;
+        }
+      }
+    } else {
+      mapTransformStyle = `translate(${map2DView.panX}px, ${map2DView.panY}px) scale(${map2DView.zoom})`;
+    }
+  }
+
+  const mercatorWidthKm = computeMercatorViewWidthKm(mercatorView);
   const stats = world?.stats;
 
   return (
@@ -432,9 +734,13 @@ export function App() {
             type="button"
             className="btn-secondary"
             onClick={handleExportPng}
-            disabled={isGenerating || !world}
+            disabled={isGenerating || isExportingPng || !world}
           >
-            表示中の地図を PNG 保存
+            {isExportingPng
+              ? "高解像度 PNG を生成中..."
+              : viewMode === "2d" && projection === "mercator"
+                ? "高解像度 PNG 保存 (2400px)"
+                : "表示中の地図を PNG 保存"}
           </button>
         </section>
 
@@ -510,7 +816,11 @@ export function App() {
               checked={showGraticule}
               onChange={(e) => setShowGraticule(e.target.checked)}
             />
-            <span>緯線・経線グリッドを表示（30°刻み）</span>
+            <span>
+              {viewMode === "2d" && projection === "mercator"
+                ? "緯線・経線グリッド（自動間隔）"
+                : "緯線・経線グリッドを表示（30°刻み）"}
+            </span>
           </label>
         </section>
 
@@ -709,20 +1019,23 @@ export function App() {
         <div className="map-frame" ref={mapFrameRef}>
           <canvas
             ref={mapCanvasRef}
-            width={MAP_WIDTH}
-            height={MAP_HEIGHT}
-            style={{
-              transform: `translate(${map2DView.panX}px, ${map2DView.panY}px) scale(${map2DView.zoom})`,
-            }}
+            width={projection === "mercator" ? REGIONAL_SIZE : MAP_WIDTH}
+            height={projection === "mercator" ? REGIONAL_SIZE : MAP_HEIGHT}
+            style={mapTransformStyle ? { transform: mapTransformStyle } : undefined}
             className={
               viewMode === "2d"
-                ? isDragging2D
-                  ? "map-canvas panning"
-                  : map2DView.zoom > 1.01
-                    ? "map-canvas zoomable"
-                    : "map-canvas"
+                ? projection === "mercator"
+                  ? isDragging2D
+                    ? "map-canvas mercator panning"
+                    : "map-canvas mercator"
+                  : isDragging2D
+                    ? "map-canvas panning"
+                    : map2DView.zoom > 1.01
+                      ? "map-canvas zoomable"
+                      : "map-canvas"
                 : "map-canvas hidden"
             }
+            onDoubleClick={handleMapDoubleClick}
             onPointerDown={handleMapPointerDown}
             onPointerMove={handleMapPointerMove}
             onPointerUp={handleMapPointerUp}
@@ -765,6 +1078,36 @@ export function App() {
                   視点リセット
                 </button>
               </>
+            ) : projection === "mercator" ? (
+              <>
+                <span>
+                  表示幅 {formatWidthKm(mercatorWidthKm)}（{mercatorView.zoom.toFixed(1)}x）
+                </span>
+                {isRenderingRegion && <span className="hud-badge">詳細更新中</span>}
+                <button
+                  type="button"
+                  className="btn-hud btn-hud-icon"
+                  aria-label="縮小"
+                  onClick={() => handleMercatorZoomStep(0.5)}
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  className="btn-hud btn-hud-icon"
+                  aria-label="拡大"
+                  onClick={() => handleMercatorZoomStep(2.0)}
+                >
+                  ＋
+                </button>
+                <button
+                  type="button"
+                  className="btn-hud"
+                  onClick={() => setMercatorView(DEFAULT_MERCATOR_VIEW)}
+                >
+                  視点リセット
+                </button>
+              </>
             ) : (
               <>
                 <span>
@@ -802,7 +1145,30 @@ export function App() {
         </div>
 
         <div className="legend-bar">
-          {layer === "satellite" ? (
+          {layer === "atlas" ? (
+            <>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#96d0ec" }} />
+                海洋・沿岸浅瀬
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#e2f6e2" }} />
+                平野・低地
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#b6dcb8" }} />
+                山地・森林起伏
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#f2ecd6" }} />
+                乾燥・砂漠地帯
+              </span>
+              <span className="legend-item">
+                <i className="swatch" style={{ background: "#9ad4f4" }} />
+                河川・湖沼（拡大で支流を自動詳細化）
+              </span>
+            </>
+          ) : layer === "satellite" ? (
             <>
               <span className="legend-item">
                 <i className="swatch" style={{ background: "#164a26" }} />
@@ -1038,9 +1404,9 @@ export function App() {
                   <div>
                     <dt>座標</dt>
                     <dd>
-                      {Math.abs(inspection.latDeg).toFixed(1)}°
+                      {Math.abs(inspection.latDeg).toFixed(2)}°
                       {inspection.latDeg >= 0 ? "N" : "S"},{" "}
-                      {Math.abs(inspection.lonDeg).toFixed(1)}°
+                      {Math.abs(inspection.lonDeg).toFixed(2)}°
                       {inspection.lonDeg >= 0 ? "E" : "W"}
                     </dd>
                   </div>
@@ -1115,7 +1481,9 @@ export function App() {
               <p className="inspector-subhint">
                 {viewMode === "3d"
                   ? "ドラッグで極や裏側まで自在に回転でき、ホイールで拡大縮小できます。"
-                  : "左パネルから「2D 投影図法」や「球体 (3D)」を切り替えられます。"}
+                  : projection === "mercator"
+                    ? "ホイールやダブルクリックで幅 50〜100 km 級まで拡大でき、拡大した範囲の海岸線・山岳・支流がリアルタイムに詳細化されます。"
+                    : "左パネルから「詳細ズーム（Webメルカトル）」や「球体 (3D)」を切り替えられます。"}
               </p>
             </div>
           )}

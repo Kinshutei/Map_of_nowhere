@@ -75,6 +75,89 @@ export const KOPPEN_LABELS: Readonly<Record<number, string>> = {
 };
 
 /**
+ * 単一地点の標高・緯度・気候値からバイオーム ID とケッペン気候区分 ID を返す。
+ */
+export function classifyPointBiome(
+  h: number,
+  latRad: number,
+  tMean: number,
+  tRange: number,
+  rawPrecip: number,
+  riverFlux: number,
+  windEastVal: number
+): { biomeId: number; koppenId: number } {
+  if (h < 0) {
+    return { biomeId: BIOME_OCEAN, koppenId: KOPPEN_OCEAN };
+  }
+  const tWarm = tMean + tRange * 0.5;
+  const tCold = tMean - tRange * 0.5;
+  const absLatDeg = Math.abs((latRad * 180) / Math.PI);
+  const riverBonus =
+    riverFlux > 1800 ? Math.min(260, Math.log10(riverFlux / 1200) * 190) : 0;
+  const effPrecip = rawPrecip + riverBonus;
+  const snowlineM = 5100 - 4300 * Math.pow(Math.sin((absLatDeg * Math.PI) / 180), 1.45);
+  const aridThreshold = Math.max(120, 20 * Math.max(0, tMean) + 140);
+  const desertLimit = aridThreshold * 0.52;
+  const steppeLimit = aridThreshold * 1.02;
+
+  let k: number;
+  if (tWarm < 0 || h >= snowlineM + 350) {
+    k = KOPPEN_EF;
+  } else if (tWarm < 10) {
+    k = KOPPEN_ET;
+  } else if (effPrecip < desertLimit) {
+    k = tMean >= 18 ? KOPPEN_BWH : KOPPEN_BWK;
+  } else if (effPrecip < steppeLimit) {
+    k = tMean >= 18 ? KOPPEN_BSH : KOPPEN_BSK;
+  } else if (tCold >= 17.5 || tMean >= 22.5) {
+    if (effPrecip >= 1850) k = KOPPEN_AF;
+    else if (effPrecip >= 1150) k = KOPPEN_AM;
+    else k = KOPPEN_AW;
+  } else if (tCold >= -3) {
+    if (absLatDeg >= 26 && absLatDeg <= 43 && effPrecip < 820 && windEastVal > -0.15) {
+      k = KOPPEN_CS;
+    } else if (tWarm >= 22) {
+      k = KOPPEN_CFA;
+    } else {
+      k = KOPPEN_CFB;
+    }
+  } else {
+    k = tWarm >= 15 && tMean > 1.5 ? KOPPEN_DFB : KOPPEN_DFC;
+  }
+
+  let b: number;
+  if (k === KOPPEN_EF) {
+    b = BIOME_ICE_SHEET;
+  } else if (h >= 3100 && tWarm < 13) {
+    b = BIOME_ALPINE;
+  } else if (k === KOPPEN_ET) {
+    b = BIOME_TUNDRA;
+  } else if (k === KOPPEN_BWH) {
+    b = BIOME_HOT_DESERT;
+  } else if (k === KOPPEN_BWK) {
+    b = tMean >= 11 ? BIOME_HOT_DESERT : BIOME_COLD_DESERT;
+  } else if (k === KOPPEN_BSH || k === KOPPEN_AW) {
+    b = BIOME_SAVANNA;
+  } else if (k === KOPPEN_BSK) {
+    b = BIOME_STEPPE;
+  } else if (k === KOPPEN_AF) {
+    b = BIOME_TROPICAL_RAINFOREST;
+  } else if (k === KOPPEN_AM) {
+    b = BIOME_TROPICAL_SEASONAL;
+  } else if (k === KOPPEN_CS) {
+    b = BIOME_MEDITERRANEAN;
+  } else if (k === KOPPEN_CFA || k === KOPPEN_CFB) {
+    b = effPrecip >= 1650 ? BIOME_TEMPERATE_RAINFOREST : BIOME_TEMPERATE_FOREST;
+  } else if (k === KOPPEN_DFB) {
+    b = effPrecip < 450 ? BIOME_STEPPE : BIOME_TEMPERATE_FOREST;
+  } else {
+    b = effPrecip < 260 ? BIOME_TUNDRA : BIOME_TAIGA;
+  }
+
+  return { biomeId: b, koppenId: k };
+}
+
+/**
  * 気温（年平均・季節較差）・降水量・標高・河川流量（オアシス／大河補正）から
  * ウィッタカー系バイオームとケッペン気候区分を分類する。
  */

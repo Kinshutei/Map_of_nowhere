@@ -1,9 +1,67 @@
 /**
- * 2D 世界地図の投影法（正距円筒図法 / ナチュラルアース図法 / モルワイデ図法）の
+ * 2D 世界地図の投影法（Web メルカトル / ナチュラルアース / モルワイデ / 正距円筒）の
  * 順変換 (lon, lat) -> (x, y) と 逆変換 (normX, normY) -> (lon, lat) を提供する。
  */
 
-export type MapProjection = "equirectangular" | "natural-earth" | "mollweide";
+export type MapProjection =
+  | "mercator"
+  | "natural-earth"
+  | "mollweide"
+  | "equirectangular";
+
+export const EARTH_CIRCUMFERENCE_KM = 40075.017;
+export const MAX_MERCATOR_LAT = (85.05112878 * Math.PI) / 180;
+
+export interface MercatorViewport {
+  /** 中心の正規化メルカトル X (0..1, 経度 -PI..+PI) */
+  centerX: number;
+  /** 中心の正規化メルカトル Y (0..1, 緯度 +85.05°..-85.05°) */
+  centerY: number;
+  /** ズーム倍率 (1.0 = 全球, 300.0 = 幅約 100 km, 最大 600.0 = 幅約 50 km) */
+  zoom: number;
+}
+
+export const DEFAULT_MERCATOR_VIEW: MercatorViewport = {
+  centerX: 0.5,
+  centerY: 0.5,
+  zoom: 1.0,
+};
+
+export function wrapUnit(v: number): number {
+  const m = v % 1;
+  return m < 0 ? m + 1 : m;
+}
+
+export function clampMercatorCenterY(y: number, zoom: number): number {
+  const halfSpan = 0.5 / Math.max(1, zoom);
+  if (halfSpan >= 0.5) return 0.5;
+  return Math.max(halfSpan, Math.min(1 - halfSpan, y));
+}
+
+export function lonLatToMercatorNorm(lon: number, lat: number): [number, number] {
+  const clampedLat = Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, lat));
+  const mx = wrapUnit((lon + Math.PI) / (Math.PI * 2));
+  const my =
+    0.5 - Math.log(Math.tan(Math.PI * 0.25 + clampedLat * 0.5)) / (Math.PI * 2);
+  return [mx, Math.max(0, Math.min(1, my))];
+}
+
+export function mercatorNormToLonLat(
+  mx: number,
+  my: number
+): { lon: number; lat: number } {
+  const wx = wrapUnit(mx);
+  const cy = Math.max(0, Math.min(1, my));
+  const lon = wx * Math.PI * 2 - Math.PI;
+  const lat = 2 * Math.atan(Math.exp((0.5 - cy) * Math.PI * 2)) - Math.PI * 0.5;
+  return { lon, lat };
+}
+
+/** メルカトルビューポートの現在の実距離表示幅 (km) を返す */
+export function computeMercatorViewWidthKm(view: MercatorViewport): number {
+  const { lat } = mercatorNormToLonLat(view.centerX, view.centerY);
+  return (EARTH_CIRCUMFERENCE_KM * Math.max(0.08, Math.cos(lat))) / Math.max(1, view.zoom);
+}
 
 const PI = Math.PI;
 const TWO_PI = Math.PI * 2;
@@ -77,6 +135,11 @@ export function projectLonLat(
   width: number,
   height: number
 ): [number, number] {
+  if (projection === "mercator") {
+    const [mx, my] = lonLatToMercatorNorm(lon, lat);
+    return [mx * width, my * height];
+  }
+
   if (projection === "equirectangular") {
     return [
       ((lon + PI) / TWO_PI) * width,
@@ -121,6 +184,10 @@ export function unprojectNormalized(
   projection: MapProjection
 ): { lon: number; lat: number } | null {
   if (normX < 0 || normX > 1 || normY < 0 || normY > 1) return null;
+
+  if (projection === "mercator") {
+    return mercatorNormToLonLat(normX, normY);
+  }
 
   if (projection === "equirectangular") {
     return {
