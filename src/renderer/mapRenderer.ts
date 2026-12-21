@@ -27,6 +27,7 @@ import {
   WATER_BODY_SALT_LAKE,
   type WorldTectonicsData,
 } from "../simulation";
+import { SimplexNoise3D } from "../simulation/noise";
 import {
   projectLonLat,
   unprojectNormalized,
@@ -296,6 +297,55 @@ export function bakeEquirectangularGrid(
     }
   }
 
+  // 球面 3D 高周波ノイズによる海岸線（入り江・岬・小島）と山岳尾根のサブメッシュ微細化
+  const microNoise = new SimplexNoise3D(`${world.params.seed}:micro-coast`);
+  const cosLonTable = new Float32Array(width);
+  const sinLonTable = new Float32Array(width);
+  for (let px = 0; px < width; px++) {
+    const lon = ((px + 0.5) / width) * TWO_PI - Math.PI;
+    cosLonTable[px] = Math.cos(lon);
+    sinLonTable[px] = Math.sin(lon);
+  }
+
+  for (let py = 0; py < height; py++) {
+    const lat = HALF_PI - ((py + 0.5) / height) * Math.PI;
+    const cosLat = Math.cos(lat);
+    const sinLat = Math.sin(lat);
+    const row = py * width;
+    for (let px = 0; px < width; px++) {
+      const idx = row + px;
+      if (waterBodyType[idx] !== WATER_BODY_NONE) continue;
+      const h = elevation[idx];
+
+      if (h > -420 && h < 540) {
+        // 海岸線帯: リアス海岸・フィヨルド・小島・入り江を 3 オクターブの球面 3D fBm で刻む
+        const sx = cosLat * cosLonTable[px];
+        const sy = sinLat;
+        const sz = cosLat * sinLonTable[px];
+        const n1 = microNoise.noise3D(sx * 26, sy * 26, sz * 26);
+        const n2 = microNoise.noise3D(sx * 58 + 7.3, sy * 58, sz * 58);
+        const n3 = microNoise.noise3D(sx * 124, sy * 124 + 4.1, sz * 124);
+        const fbm = n1 * 0.54 + n2 * 0.30 + n3 * 0.16;
+        // 海岸線 (h=0) 付近で最大振幅、離れるほど滑らかに減衰
+        const coastEnvelope =
+          h >= 0
+            ? Math.max(0, 1 - h / 540)
+            : Math.max(0, 1 + h / 420);
+        elevation[idx] = h + fbm * 155 * (0.28 + 0.72 * coastEnvelope);
+      } else if (h >= 540) {
+        // 内陸・山岳帯: 細かな尾根と谷筋を追加
+        const sx = cosLat * cosLonTable[px];
+        const sy = sinLat;
+        const sz = cosLat * sinLonTable[px];
+        const r1 = 1 - Math.abs(microNoise.noise3D(sx * 30 + 3.1, sy * 30, sz * 30));
+        const r2 = 1 - Math.abs(microNoise.noise3D(sx * 68, sy * 68 + 9.4, sz * 68));
+        const ridge = (r1 * r1 * 0.65 + r2 * r2 * 0.35) - 0.38;
+        const mountainWeight = Math.min(1, (h - 400) / 2200);
+        elevation[idx] = h + ridge * 320 * (0.18 + 0.82 * mountainWeight);
+      }
+    }
+  }
+
   return {
     width,
     height,
@@ -511,7 +561,9 @@ function renderBaseEquirectPixels(
       const pxR = (px + 1) % width;
       const dzdx = (elevation[row + pxR] - elevation[row + pxL]) * 0.5;
       const dzdy = (elevation[pyDown + px] - elevation[pyUp + px]) * 0.5;
-      const slopeScale = h >= 0 ? 1 / 420 : 1 / 2800;
+      // 解像度が上がると 1px あたりの水平距離が短くなるため解像度比で勾配スケールを補正
+      const resFactor = width / 1200;
+      const slopeScale = (h >= 0 ? 1 / 420 : 1 / 2800) * resFactor;
       const nx = -dzdx * slopeScale;
       const ny = -dzdy * slopeScale;
       const nz = 1;
@@ -806,6 +858,45 @@ function drawRiverNetwork(
   ctx.save();
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
+  const resScale = width / 1200;
+
+  const strokeMeanderingSegment = (
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    seedVal: number
+  ) => {
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.8) {
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
+      return;
+    }
+
+    // 決定論的な法線オフセットで両端を固定したまま自然な S 字／C 字蛇行を描く
+    const nx = -dy / len;
+    const ny = dx / len;
+    const h1 = Math.sin(seedVal * 127.1 + 311.7) * 43758.5453;
+    const h2 = Math.sin(seedVal * 269.5 + 183.3) * 43758.5453;
+    const r1 = (h1 - Math.floor(h1)) * 2 - 1; // [-1, 1]
+    const r2 = (h2 - Math.floor(h2)) * 2 - 1; // [-1, 1]
+    const amp = len * 0.24;
+
+    const c1x = x0 + dx * 0.33 + nx * amp * r1;
+    const c1y = y0 + dy * 0.33 + ny * amp * r1;
+    const c2x = x0 + dx * 0.67 + nx * amp * r2;
+    const c2y = y0 + dy * 0.67 + ny * amp * r2;
+
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.bezierCurveTo(c1x, c1y, c2x, c2y, x1, y1);
+    ctx.stroke();
+  };
 
   for (let i = 0; i < segs.length; i += 5) {
     const lon0 = segs[i];
@@ -814,18 +905,22 @@ function drawRiverNetwork(
     const lat1 = segs[i + 3];
     const flux = segs[i + 4];
 
-    // 日付変更線跨ぎは擬円筒・楕円では左右端に飛ぶためスキップ（正距円筒のみラップ描画）
     const wraps = Math.abs(lon1 - lon0) > Math.PI;
     if (wraps && projection !== "equirectangular") continue;
 
     const logFactor = Math.max(0, Math.log10(Math.max(400, flux) / 400));
-    const lineWidth = Math.min(3.8, (highlightMode ? 1.0 : 0.75) + logFactor * 0.95);
-    const alpha = Math.min(0.95, (highlightMode ? 0.65 : 0.55) + logFactor * 0.22);
+    const lineWidth = Math.min(
+      4.4 * resScale,
+      ((highlightMode ? 0.85 : 0.65) + logFactor * 0.88) * resScale
+    );
+    const alpha = Math.min(0.95, (highlightMode ? 0.68 : 0.58) + logFactor * 0.22);
 
     ctx.lineWidth = lineWidth;
     ctx.strokeStyle = highlightMode
       ? `rgba(88, 206, 255, ${alpha.toFixed(2)})`
-      : `rgba(38, 122, 198, ${alpha.toFixed(2)})`;
+      : `rgba(34, 114, 192, ${alpha.toFixed(2)})`;
+
+    const seedVal = lon0 * 17.3 + lat0 * 31.7 + lon1 * 11.1 + lat1 * 23.9;
 
     if (wraps && projection === "equirectangular") {
       const l0 = lon0 < 0 ? lon0 + TWO_PI : lon0;
@@ -834,23 +929,14 @@ function drawRiverNetwork(
       const y0 = ((HALF_PI - lat0) / Math.PI) * height;
       const x1 = ((l1 + Math.PI) / TWO_PI) * width;
       const y1 = ((HALF_PI - lat1) / Math.PI) * height;
-      ctx.beginPath();
-      ctx.moveTo(x0, y0);
-      ctx.lineTo(x1, y1);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(x0 - width, y0);
-      ctx.lineTo(x1 - width, y1);
-      ctx.stroke();
+      strokeMeanderingSegment(x0, y0, x1, y1, seedVal);
+      strokeMeanderingSegment(x0 - width, y0, x1 - width, y1, seedVal);
       continue;
     }
 
     const [x0, y0] = projectLonLat(lon0, lat0, projection, width, height);
     const [x1, y1] = projectLonLat(lon1, lat1, projection, width, height);
-    ctx.beginPath();
-    ctx.moveTo(x0, y0);
-    ctx.lineTo(x1, y1);
-    ctx.stroke();
+    strokeMeanderingSegment(x0, y0, x1, y1, seedVal);
   }
 
   ctx.restore();
@@ -863,7 +949,7 @@ function drawGraticule(
   projection: MapProjection
 ): void {
   ctx.save();
-  ctx.lineWidth = 1;
+  ctx.lineWidth = Math.max(1, width / 1200);
 
   // 経線 (30°刻み、曲線で投影)
   ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
@@ -902,11 +988,12 @@ function drawPlateVelocityArrows(
   projection: MapProjection
 ): void {
   ctx.save();
+  const resScale = width / 1200;
 
   for (const plate of world.plates) {
     if (plate.vertexCount === 0) continue;
     const isMicro = plate.scale === "micro";
-    if (isMicro && plate.vertexCount < 90) continue;
+    if (isMicro && plate.vertexCount < world.vertexCount * 0.0022) continue;
 
     const [rx, ry, rz] = plate.center;
     const lat = Math.asin(Math.max(-1, Math.min(1, ry)));
@@ -935,19 +1022,19 @@ function drawPlateVelocityArrows(
     if (isMicro) {
       ctx.strokeStyle = "rgba(255, 255, 255, 0.58)";
       ctx.fillStyle = "rgba(255, 255, 255, 0.58)";
-      ctx.lineWidth = 1.25;
-      drawArrow(ctx, x, y, vEast * 18, -vNorth * 18, 4.5);
+      ctx.lineWidth = 1.25 * resScale;
+      drawArrow(ctx, x, y, vEast * 18 * resScale, -vNorth * 18 * resScale, 4.5 * resScale);
     } else {
       ctx.strokeStyle = "rgba(255, 255, 255, 0.94)";
       ctx.fillStyle = "rgba(255, 255, 255, 0.94)";
-      ctx.lineWidth = 2;
-      drawArrow(ctx, x, y, vEast * 34, -vNorth * 34, 7);
+      ctx.lineWidth = 2 * resScale;
+      drawArrow(ctx, x, y, vEast * 34 * resScale, -vNorth * 34 * resScale, 7 * resScale);
 
-      ctx.font = "600 11px system-ui, sans-serif";
+      ctx.font = `600 ${Math.round(11 * resScale)}px system-ui, sans-serif`;
       ctx.fillStyle = "rgba(10, 14, 24, 0.8)";
-      ctx.fillText(`P${plate.id + 1}`, x + 5, y - 5);
+      ctx.fillText(`P${plate.id + 1}`, x + 5 * resScale, y - 5 * resScale);
       ctx.fillStyle = "rgba(255, 255, 255, 0.96)";
-      ctx.fillText(`P${plate.id + 1}`, x + 4, y - 6);
+      ctx.fillText(`P${plate.id + 1}`, x + 4 * resScale, y - 6 * resScale);
     }
   }
 
@@ -962,6 +1049,7 @@ function drawWindAndCurrentArrows(
   projection: MapProjection
 ): void {
   ctx.save();
+  const resScale = width / 1200;
 
   for (let latDeg = -75; latDeg <= 75; latDeg += 10) {
     const lat = (latDeg * Math.PI) / 180;
@@ -987,9 +1075,9 @@ function drawWindAndCurrentArrows(
               : "rgba(232, 242, 255, 0.78)";
         ctx.strokeStyle = color;
         ctx.fillStyle = color;
-        ctx.lineWidth = 1.6;
-        const len = Math.min(22, 8 + mag * 14);
-        drawArrow(ctx, px, py, (ce / mag) * len, (-cn / mag) * len, 4.5);
+        ctx.lineWidth = 1.6 * resScale;
+        const len = Math.min(22, 8 + mag * 14) * resScale;
+        drawArrow(ctx, px, py, (ce / mag) * len, (-cn / mag) * len, 4.5 * resScale);
       } else {
         const we = grid.windEast[idx];
         const wn = grid.windNorth[idx];
@@ -997,9 +1085,9 @@ function drawWindAndCurrentArrows(
         if (mag < 0.12) continue;
         ctx.strokeStyle = "rgba(255, 242, 178, 0.78)";
         ctx.fillStyle = "rgba(255, 242, 178, 0.78)";
-        ctx.lineWidth = 1.25;
-        const len = Math.min(18, 7 + mag * 10);
-        drawArrow(ctx, px, py, (we / mag) * len, (-wn / mag) * len, 4);
+        ctx.lineWidth = 1.25 * resScale;
+        const len = Math.min(18, 7 + mag * 10) * resScale;
+        drawArrow(ctx, px, py, (we / mag) * len, (-wn / mag) * len, 4 * resScale);
       }
     }
   }

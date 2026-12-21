@@ -140,7 +140,8 @@ export function generateClimate(
   }
 
   // 3. 表層海流（風応力 + 大陸岸ブロッキングによる亜熱帯／亜寒帯還流 + 暖流/寒流）
-  onProgress?.("表層海流と暖流・寒流を模擬中", 0.8);
+  onProgress?.("表層海流と暖流・寒流を模擬中", 0.78);
+  const resScale = Math.max(0.5, Math.min(2.2, 110 / edgeKm));
   const { currentEast, currentNorth, oceanTempAnomalyC } = simulateOceanCurrents(
     mesh,
     elevation,
@@ -150,11 +151,12 @@ export function generateClimate(
     eastZ,
     northX,
     northY,
-    northZ
+    northZ,
+    resScale
   );
 
   // 4. 気温（緯度日射 + 標高減率 -6.5°C/km + 海流移流 + 大陸度）
-  onProgress?.("気温と季節較差を計算中", 0.86);
+  onProgress?.("気温と季節較差を計算中", 0.84);
   const temperatureC = new Float32Array(n);
   const tempRangeC = new Float32Array(n);
 
@@ -164,7 +166,8 @@ export function generateClimate(
     elevation,
     oceanTempAnomalyC,
     wind3D,
-    distFromOceanKm
+    distFromOceanKm,
+    resScale
   );
 
   for (let i = 0; i < n; i++) {
@@ -303,7 +306,8 @@ function simulateOceanCurrents(
   eastZ: Float32Array,
   northX: Float32Array,
   northY: Float32Array,
-  northZ: Float32Array
+  northZ: Float32Array,
+  resScale: number
 ): {
   currentEast: Float32Array;
   currentNorth: Float32Array;
@@ -421,7 +425,7 @@ function simulateOceanCurrents(
   }
 
   // 反復緩和: 海洋内の連続性（粘性拡散 + 海岸すべり境界条件）で滑らかな還流場を構築
-  const iterations = 18;
+  const iterations = Math.round(18 * Math.min(1.5, resScale));
   for (let iter = 0; iter < iterations; iter++) {
     for (let i = 0; i < n; i++) {
       if (elevation[i] >= 0) continue;
@@ -497,7 +501,8 @@ function simulateOceanCurrents(
     sst[i] = t;
   }
 
-  const advectSteps = 34;
+  const advectSteps = Math.round(34 * Math.min(1.8, resScale));
+  const relaxRate = 0.045 / Math.min(1.8, resScale);
   for (let step = 0; step < advectSteps; step++) {
     for (let i = 0; i < n; i++) {
       if (elevation[i] >= 0) continue;
@@ -506,7 +511,7 @@ function simulateOceanCurrents(
       const vz = cur[i * 3 + 2];
       const speed = Math.hypot(vx, vy, vz);
       if (speed < 1e-4) {
-        nextSst[i] = sst[i] * 0.94 + baseSst[i] * 0.06;
+        nextSst[i] = sst[i] * (1 - relaxRate * 1.2) + baseSst[i] * (relaxRate * 1.2);
         continue;
       }
 
@@ -536,9 +541,9 @@ function simulateOceanCurrents(
 
       const advected = wSum > 0 ? upSum / wSum : sst[i];
       const mixRate = Math.min(0.78, speed * 0.72);
-      // 太陽放射への熱緩和 (4.5%) との平衡で黒潮・メキシコ湾流・ペルー海流級の ±5〜6°C 異常を形成
+      // 太陽放射への熱緩和との平衡で黒潮・メキシコ湾流・ペルー海流級の ±5〜6°C 異常を形成
       const moved = sst[i] * (1 - mixRate) + advected * mixRate;
-      nextSst[i] = moved * 0.955 + baseSst[i] * 0.045;
+      nextSst[i] = moved * (1 - relaxRate) + baseSst[i] * relaxRate;
     }
     const tmp = sst;
     sst = nextSst;
@@ -563,14 +568,16 @@ function advectMarineAnomalyToLand(
   elevation: Float32Array,
   oceanTempAnomalyC: Float32Array,
   wind3D: Float32Array,
-  distFromOceanKm: Float32Array
+  distFromOceanKm: Float32Array,
+  resScale: number
 ): Float32Array {
   const n = mesh.vertexCount;
   const { positions, neighborOffsets, neighbors } = mesh;
   let field = new Float32Array(oceanTempAnomalyC);
   let next = new Float32Array(n);
 
-  for (let iter = 0; iter < 14; iter++) {
+  const iters = Math.round(14 * Math.min(1.7, resScale));
+  for (let iter = 0; iter < iters; iter++) {
     for (let i = 0; i < n; i++) {
       if (elevation[i] < 0) {
         next[i] = oceanTempAnomalyC[i];
@@ -743,10 +750,10 @@ function simulatePrecipitation(
     moisture[i] = elevation[i] < 0 ? oceanMoistureCap[i] : 0.25;
   }
 
-  // 42 ステップの風上移流＋地形性降雨・雨陰消耗ループ
-  const totalSteps = 42;
-  const measureStartStep = 14; // 準定常状態に達してから降水量を積算
-  const stepDistScale = Math.max(0.6, Math.min(1.4, edgeKm / 115));
+  // 解像度に応じたステップ数と1ステップ当たり降雨率（どの細分割でも同じ輸送距離・降水量になる）
+  const stepDistScale = Math.max(0.35, Math.min(1.5, edgeKm / 115));
+  const totalSteps = Math.round(42 / Math.max(0.5, stepDistScale));
+  const measureStartStep = Math.round(totalSteps * 0.34);
 
   for (let step = 0; step < totalSteps; step++) {
     for (let i = 0; i < n; i++) {
@@ -767,7 +774,7 @@ function simulatePrecipitation(
 
       if (h < 0) {
         // 海上では蒸発で水蒸気が速やかに補給され、一部は海上で降雨
-        const evap = (oceanMoistureCap[i] - m) * 0.42;
+        const evap = (oceanMoistureCap[i] - m) * Math.min(0.55, 0.42 * stepDistScale);
         m = Math.max(0, m + evap);
         const rainRate = Math.min(0.45, 0.14 * zonalConvection[i] * stepDistScale);
         const rain = m * rainRate;
@@ -784,17 +791,15 @@ function simulatePrecipitation(
         const orographicRate = Math.min(0.62, (climbMeters / 1500) * 0.48);
 
         // 高標高そのものによる冷却凝結
-        const altitudeCondense = h > 1800 ? Math.min(0.22, ((h - 1800) / 5000) * 0.22) : 0;
+        const altitudeCondense = h > 1800 ? Math.min(0.22, ((h - 1800) / 5000) * 0.22 * stepDistScale) : 0;
 
         // 過飽和分 + 対流/前線降雨 + 地形性降雨
-        const excess = Math.max(0, m - localCap) * 0.42;
+        const excess = Math.max(0, m - localCap) * Math.min(0.55, 0.42 * stepDistScale);
         const baseRainRate =
           0.068 * zonalConvection[i] * coastalCurrentFactor[i] * stepDistScale;
         const totalRainFraction = Math.min(0.75, baseRainRate + orographicRate + altitudeCondense);
 
         const rain = Math.min(m, excess + (m - excess) * totalRainFraction);
-        // 降った雨の一部は植生・土壌からの蒸発散リサイクルとして大気へ戻る（内陸森林の維持）
-        // ただし高山脈の風上での急激な凝結時は大きく消費され、風下に雨陰砂漠を生む
         const recycleRatio =
           h < 1200 && temperatureC[i] > 4
             ? Math.max(0.18, 0.56 - orographicRate * 0.85)
@@ -815,11 +820,11 @@ function simulatePrecipitation(
   }
 
   // 積算降水量を現実地球の年降水量 (mm/年) スケールへ変換し、1パス軽く平滑化
-  const measureSteps = totalSteps - measureStartStep;
+  // stepDistScale で割り戻すことで解像度に依らず同じ mm/年 スケールを維持する
+  const measureSteps = Math.max(1, totalSteps - measureStartStep);
   const rawPrecip = new Float32Array(n);
   for (let i = 0; i < n; i++) {
-    const avgStepRain = precipAccum[i] / measureSteps;
-    // 地球スケール変換: 砂漠 <250mm, ステップ 250-500mm, 温帯林 500-1500mm, 熱帯雨林 1500-4000mm
+    const avgStepRain = precipAccum[i] / (measureSteps * stepDistScale);
     const mm = Math.pow(Math.max(0, avgStepRain), 0.94) * 29500;
     rawPrecip[i] = Math.max(20, Math.min(5200, mm));
   }

@@ -5,7 +5,6 @@ import {
   type WorldTectonicsData,
 } from "./simulation";
 import {
-  bakeEquirectangularGrid,
   inspectMapPoint,
   renderMapToCanvas,
   type BakedMapGrid,
@@ -24,9 +23,21 @@ import type {
   WorkerResponseMessage,
 } from "./worker/simulationWorker";
 
-const MAP_WIDTH = 1200;
-const MAP_HEIGHT = 600;
-const GLOBE_SIZE = 800;
+const MAP_WIDTH = 2400;
+const MAP_HEIGHT = 1200;
+const GLOBE_SIZE = 1200;
+
+interface Map2DViewState {
+  zoom: number;
+  panX: number;
+  panY: number;
+}
+
+const DEFAULT_MAP_2D_VIEW: Map2DViewState = {
+  zoom: 1.0,
+  panX: 0,
+  panY: 0,
+};
 
 type ViewMode = "2d" | "3d";
 
@@ -68,6 +79,8 @@ export function App() {
   const [layer, setLayer] = useState<MapLayer>("satellite");
   const [showGraticule, setShowGraticule] = useState(true);
   const [showHydrology, setShowHydrology] = useState(true);
+  const [map2DView, setMap2DView] = useState<Map2DViewState>(DEFAULT_MAP_2D_VIEW);
+  const [isDragging2D, setIsDragging2D] = useState(false);
   const [globeView, setGlobeView] = useState<GlobeViewState>(DEFAULT_GLOBE_VIEW);
   const [isDraggingGlobe, setIsDraggingGlobe] = useState(false);
 
@@ -81,11 +94,17 @@ export function App() {
 
   const workerRef = useRef<Worker | null>(null);
   const requestIdRef = useRef(0);
+  const mapFrameRef = useRef<HTMLDivElement | null>(null);
   const mapCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const globeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const globeTexCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const globeRendererRef = useRef<GlobeRenderer | null>(null);
   const globeViewRef = useRef<GlobeViewState>(DEFAULT_GLOBE_VIEW);
+  const drag2DRef = useRef<{
+    pointerId: number;
+    lastX: number;
+    lastY: number;
+  } | null>(null);
   const dragStateRef = useRef<{
     pointerId: number;
     lastX: number;
@@ -104,6 +123,8 @@ export function App() {
       type: "generate",
       requestId,
       params: nextParams,
+      mapWidth: MAP_WIDTH,
+      mapHeight: MAP_HEIGHT,
     };
     workerRef.current.postMessage(req);
   }, []);
@@ -123,11 +144,8 @@ export function App() {
         setProgressStage(msg.stage);
         setProgressValue(msg.progress);
       } else if (msg.type === "result") {
-        setProgressStage("地図を投影描画中");
-        setProgressValue(0.98);
-        const baked = bakeEquirectangularGrid(msg.data, MAP_WIDTH, MAP_HEIGHT);
         setWorld(msg.data);
-        setGrid(baked);
+        setGrid(msg.grid);
         setIsGenerating(false);
         setProgressStage("完了");
         setProgressValue(1);
@@ -212,21 +230,38 @@ export function App() {
     globeRendererRef.current.render(globeView);
   }, [viewMode, globeView, world]);
 
-  // 3D 地球儀のホイールズーム
+  // 2D / 3D のホイールズーム（ページスクロール防止のため non-passive で登録）
   useEffect(() => {
-    const canvas = globeCanvasRef.current;
-    if (!canvas) return;
+    const frame = mapFrameRef.current;
+    if (!frame) return;
     const onWheel = (e: WheelEvent) => {
-      if (viewMode !== "3d") return;
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
-      setGlobeView((prev) => ({
-        ...prev,
-        zoom: Math.max(0.75, Math.min(2.8, prev.zoom * factor)),
-      }));
+      const factor = e.deltaY < 0 ? 1.16 : 1 / 1.16;
+      if (viewMode === "3d") {
+        setGlobeView((prev) => ({
+          ...prev,
+          zoom: Math.max(0.75, Math.min(5.0, prev.zoom * factor)),
+        }));
+      } else {
+        setMap2DView((prev) => {
+          const nextZoom = Math.max(1.0, Math.min(6.0, prev.zoom * factor));
+          if (nextZoom <= 1.01) {
+            return DEFAULT_MAP_2D_VIEW;
+          }
+          const scaleRatio = nextZoom / prev.zoom;
+          const rect = frame.getBoundingClientRect();
+          const maxPanX = ((nextZoom - 1) * rect.width) * 0.55;
+          const maxPanY = ((nextZoom - 1) * rect.height) * 0.45;
+          return {
+            zoom: nextZoom,
+            panX: Math.max(-maxPanX, Math.min(maxPanX, prev.panX * scaleRatio)),
+            panY: Math.max(-maxPanY, Math.min(maxPanY, prev.panY * scaleRatio)),
+          };
+        });
+      }
     };
-    canvas.addEventListener("wheel", onWheel, { passive: false });
-    return () => canvas.removeEventListener("wheel", onWheel);
+    frame.addEventListener("wheel", onWheel, { passive: false });
+    return () => frame.removeEventListener("wheel", onWheel);
   }, [viewMode]);
 
   const handleGenerate = () => {
@@ -253,12 +288,50 @@ export function App() {
     link.click();
   };
 
-  const handleMapMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handleMapPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (map2DView.zoom <= 1.01 || !mapCanvasRef.current) return;
+    mapCanvasRef.current.setPointerCapture(e.pointerId);
+    drag2DRef.current = {
+      pointerId: e.pointerId,
+      lastX: e.clientX,
+      lastY: e.clientY,
+    };
+    setIsDragging2D(true);
+  };
+
+  const handleMapPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (drag2DRef.current && drag2DRef.current.pointerId === e.pointerId) {
+      const dx = e.clientX - drag2DRef.current.lastX;
+      const dy = e.clientY - drag2DRef.current.lastY;
+      drag2DRef.current.lastX = e.clientX;
+      drag2DRef.current.lastY = e.clientY;
+
+      const frameRect = mapFrameRef.current?.getBoundingClientRect();
+      setMap2DView((prev) => {
+        const maxPanX = frameRect ? ((prev.zoom - 1) * frameRect.width) * 0.55 : 400;
+        const maxPanY = frameRect ? ((prev.zoom - 1) * frameRect.height) * 0.45 : 300;
+        return {
+          ...prev,
+          panX: Math.max(-maxPanX, Math.min(maxPanX, prev.panX + dx)),
+          panY: Math.max(-maxPanY, Math.min(maxPanY, prev.panY + dy)),
+        };
+      });
+      return;
+    }
+
     if (!world || !grid || !mapCanvasRef.current) return;
     const rect = mapCanvasRef.current.getBoundingClientRect();
     const normX = (e.clientX - rect.left) / rect.width;
     const normY = (e.clientY - rect.top) / rect.height;
     setInspection(inspectMapPoint(world, grid, normX, normY, projection));
+  };
+
+  const handleMapPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (drag2DRef.current && drag2DRef.current.pointerId === e.pointerId) {
+      mapCanvasRef.current?.releasePointerCapture(e.pointerId);
+      drag2DRef.current = null;
+      setIsDragging2D(false);
+    }
   };
 
   const handleGlobePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -541,7 +614,13 @@ export function App() {
           <label className="control">
             <div className="control-head">
               <span>球面メッシュ解像度</span>
-              <span>{params.subdivision === 6 ? "標準 (40,962点)" : "軽量 (10,242点)"}</span>
+              <span>
+                {params.subdivision === 7
+                  ? "高精細 (163,842点)"
+                  : params.subdivision === 6
+                    ? "標準 (40,962点)"
+                    : "軽量 (10,242点)"}
+              </span>
             </div>
             <select
               value={params.subdivision}
@@ -549,6 +628,7 @@ export function App() {
                 setParams({ ...params, subdivision: Number(e.target.value) })
               }
             >
+              <option value={7}>高精細 — 細分割 7（約 55 km 間隔・4倍密度）</option>
               <option value={6}>標準 — 細分割 6（約 110 km 間隔）</option>
               <option value={5}>軽量 — 細分割 5（約 220 km 間隔）</option>
             </select>
@@ -626,14 +706,30 @@ export function App() {
       </aside>
 
       <main className="stage">
-        <div className="map-frame">
+        <div className="map-frame" ref={mapFrameRef}>
           <canvas
             ref={mapCanvasRef}
             width={MAP_WIDTH}
             height={MAP_HEIGHT}
-            className={viewMode === "2d" ? "map-canvas" : "map-canvas hidden"}
-            onMouseMove={handleMapMouseMove}
-            onMouseLeave={() => setInspection(null)}
+            style={{
+              transform: `translate(${map2DView.panX}px, ${map2DView.panY}px) scale(${map2DView.zoom})`,
+            }}
+            className={
+              viewMode === "2d"
+                ? isDragging2D
+                  ? "map-canvas panning"
+                  : map2DView.zoom > 1.01
+                    ? "map-canvas zoomable"
+                    : "map-canvas"
+                : "map-canvas hidden"
+            }
+            onPointerDown={handleMapPointerDown}
+            onPointerMove={handleMapPointerMove}
+            onPointerUp={handleMapPointerUp}
+            onPointerCancel={handleMapPointerUp}
+            onPointerLeave={() => {
+              if (!drag2DRef.current) setInspection(null);
+            }}
           />
           <canvas
             ref={globeCanvasRef}
@@ -655,18 +751,35 @@ export function App() {
             }}
           />
 
-          {viewMode === "3d" && (
-            <div className="globe-hud">
-              <span>ドラッグで回転 / ホイールで拡大縮小</span>
-              <button
-                type="button"
-                className="btn-hud"
-                onClick={() => setGlobeView(DEFAULT_GLOBE_VIEW)}
-              >
-                視点リセット
-              </button>
-            </div>
-          )}
+          <div className="globe-hud">
+            {viewMode === "3d" ? (
+              <>
+                <span>
+                  ドラッグ回転 / ホイール拡大（{globeView.zoom.toFixed(1)}x）
+                </span>
+                <button
+                  type="button"
+                  className="btn-hud"
+                  onClick={() => setGlobeView(DEFAULT_GLOBE_VIEW)}
+                >
+                  視点リセット
+                </button>
+              </>
+            ) : (
+              <>
+                <span>
+                  ホイール拡大 / ドラッグ移動（{map2DView.zoom.toFixed(1)}x）
+                </span>
+                <button
+                  type="button"
+                  className="btn-hud"
+                  onClick={() => setMap2DView(DEFAULT_MAP_2D_VIEW)}
+                >
+                  視点リセット
+                </button>
+              </>
+            )}
+          </div>
 
           {isGenerating && (
             <div className="progress-overlay" role="status">

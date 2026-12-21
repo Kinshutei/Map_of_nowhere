@@ -269,6 +269,16 @@ body {
   height: auto;
   aspect-ratio: 2 / 1;
   cursor: crosshair;
+  transform-origin: center center;
+  touch-action: none;
+}
+
+.map-canvas.zoomable {
+  cursor: grab;
+}
+
+.map-canvas.panning {
+  cursor: grabbing;
 }
 
 .globe-canvas {

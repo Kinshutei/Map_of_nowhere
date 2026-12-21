@@ -46,7 +46,7 @@ export const KOPPEN_EF = 14;
 
 export interface TectonicsParams {
   seed: string;
-  /** 正二十面体の細分割レベル (5=10,242頂点, 6=40,962頂点) */
+  /** 正二十面体の細分割レベル (5=10,242頂点, 6=40,962頂点, 7=163,842頂点) */
   subdivision: number;
   /** 主要プレート数 (地球は約 14 枚) */
   plateCount: number;
@@ -62,7 +62,7 @@ export interface TectonicsParams {
 
 export const DEFAULT_TECTONICS_PARAMS: TectonicsParams = {
   seed: "earth-alt-001",
-  subdivision: 6,
+  subdivision: 7,
   plateCount: 14,
   microPlateCount: 40,
   targetLandRatio: 0.29,
